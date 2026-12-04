@@ -917,6 +917,142 @@ foreach ($catalog['body']['users'] as $listedUser) {
 check($cashierListed, 'The cashier was not listed with a password hash to check a login against.');
 check((int) $catalog['body']['cursor'] === (int) $pdo->query('SELECT MAX(id) FROM sync_changes WHERE shop_id = (SELECT shop_id FROM clients WHERE device_id = \'lite-till-device\')')->fetchColumn(), 'The catalog cursor is not the newest sync id.');
 check(array_key_exists('license', $catalog['body']) && array_key_exists('server_time', $catalog['body']), 'The licence view and server time are missing.');
+// ---- Chemist features (app 1.0.100): the shop server keeps the new fields from being lost to older tills ---------------
+// (the rules themselves: tests/verify_chemist_fields.php; here, that push_changes / lite_catalog really use them)
+$chemistStamp = static fn (int $seconds = 0): string => gmdate('Y-m-d\TH:i:s', time() + $seconds) . '.' . sprintf('%06d', random_int(0, 999999)) . 'Z';
+$chemistPacks = '[{"name":"Strip","units":10,"retailPriceCents":18000,"wholesalePriceCents":0}]';
+$storedPayload = static function (string $deviceId, int $rev) use ($pdo): ?array {
+    $select = $pdo->prepare('SELECT payload FROM sync_changes WHERE device_id = ? AND local_rev = ?');
+    $select->execute([$deviceId, $rev]);
+    $json = $select->fetchColumn();
+    return is_string($json) ? json_decode($json, true) : null;
+};
+// An up-to-date till marks the Gadget prescription-only and gives it packs.
+$marked = array_merge($newer, ['updatedAt' => $chemistStamp(1), 'prescriptionOnly' => true, 'packs' => $chemistPacks]);
+check($nativePush('products', $marked)['status'] === 200, 'Could not mark the product prescription-only.');
+// A till on an older version changes its price, sending the product without the fields it does not know.
+$olderTillEdit = array_merge($newer, ['updatedAt' => $chemistStamp(2), 'retailPriceCents' => 777]);
+unset($olderTillEdit['prescriptionOnly'], $olderTillEdit['packs']);
+check($nativePush('products', $olderTillEdit)['status'] === 200, 'Could not record the older till\'s price change.');
+$olderTillRev = $nativeRevision;
+$kept = $storedPayload('lite-shop-native-owner', $olderTillRev);
+check(($kept['retailPriceCents'] ?? null) === 777 && ($kept['prescriptionOnly'] ?? null) === true && ($kept['packs'] ?? null) === $chemistPacks,
+    'A price change from an older till wiped the product\'s Chemist fields: ' . json_encode($kept));
+$pulled = request($baseUrl, 'pull_changes', 'GET', null, $liteOwnerAuth);
+$pulledGadget = null;
+foreach ($pulled['body']['changes'] ?? [] as $change) {
+    if ((int) $change['local_rev'] === $olderTillRev && $change['device_id'] === 'lite-shop-native-owner') {
+        $pulledGadget = $change['payload'];
+    }
+}
+check(($pulledGadget['packs'] ?? null) === $chemistPacks, 'Other tills do not pull the carried-forward fields: ' . json_encode($pulledGadget));
+// The older till re-sends that revision (its reply was lost): the same revision, not a clash.
+$olderResend = ['table_name' => 'products', 'row_id' => $olderTillEdit['id'], 'local_rev' => $olderTillRev, 'updated_at' => $olderTillEdit['updatedAt'],
+    'payload' => array_merge($olderTillEdit, ['createdByDeviceId' => 'lite-shop-native-owner', 'localRev' => $olderTillRev])];
+$resent = request($baseUrl, 'push_changes', 'POST', ['changes' => [$olderResend]], $liteOwnerAuth);
+check($resent['status'] === 200, 'An older till re-sending its own revision clashed with the carried-forward copy: ' . $resent['raw']);
+// A till that updated re-sends a revision stored before the update (of a product that never had the fields), now with
+// them empty: not a clash either. (The app leaves out a field it does not know; this is the server's own allowance.)
+$beforeUpdate = array_merge($widget, ['updatedAt' => $chemistStamp(-5)]);
+check($nativePush('products', $beforeUpdate)['status'] === 200, 'Could not record the revision from before the update.');
+check(!array_key_exists('packs', $storedPayload('lite-shop-native-owner', $nativeRevision) ?? []), 'Fields were made up for a product that never had them.');
+$afterUpdate = array_merge($beforeUpdate, ['createdByDeviceId' => 'lite-shop-native-owner', 'localRev' => $nativeRevision, 'prescriptionOnly' => null, 'packs' => null]);
+$afterUpdateResend = request($baseUrl, 'push_changes', 'POST', ['changes' => [['table_name' => 'products', 'row_id' => $afterUpdate['id'], 'local_rev' => $nativeRevision,
+    'updated_at' => $afterUpdate['updatedAt'], 'payload' => $afterUpdate]]], $liteOwnerAuth);
+check($afterUpdateResend['status'] === 200, 'A revision re-sent after the update (new fields empty) clashed: ' . $afterUpdateResend['raw']);
+// A LAN relay rebuilds another till's revision from its own copy, which may know the fields: still the same revision,
+// and the copy stored first is kept.
+$afterUpdate['prescriptionOnly'] = true;
+$relayed = request($baseUrl, 'push_changes', 'POST', ['changes' => [['table_name' => 'products', 'row_id' => $afterUpdate['id'], 'local_rev' => $nativeRevision,
+    'updated_at' => $afterUpdate['updatedAt'], 'payload' => $afterUpdate]]], $liteOwnerAuth);
+check($relayed['status'] === 200, 'A re-sent revision differing only in the Chemist fields clashed: ' . $relayed['raw']);
+check(!array_key_exists('prescriptionOnly', $storedPayload('lite-shop-native-owner', $nativeRevision) ?? []), 'A re-sent revision replaced the stored copy.');
+$afterUpdate['name'] = 'Not the same revision';
+$realChange = request($baseUrl, 'push_changes', 'POST', ['changes' => [['table_name' => 'products', 'row_id' => $afterUpdate['id'], 'local_rev' => $nativeRevision,
+    'updated_at' => $afterUpdate['updatedAt'], 'payload' => $afterUpdate]]], $liteOwnerAuth);
+check($realChange['status'] === 422 && ($realChange['body']['reason'] ?? null) === 'revision_clash', 'A re-sent revision with another name was not a clash: ' . $realChange['raw']);
+
+// The lite till: with the switch off a prescription-only mark changes nothing; with it on the product is not offered.
+$liteListed = static function () use ($baseUrl, $liteAuth): array {
+    $ids = [];
+    foreach (request($baseUrl, 'lite_catalog', 'GET', null, $liteAuth)['body']['products'] ?? [] as $listed) {
+        $ids[$listed['id']] = $listed;
+    }
+    return $ids;
+};
+check(isset($liteListed()[$gadget['id']]), 'With Chemist features off, a product marked prescription-only was hidden from the lite till.');
+$chemistSettings = ['id' => '00000000-0000-4000-8000-00000000c4e1', 'createdAt' => $chemistStamp(), 'updatedAt' => $chemistStamp(3), 'deletedAt' => null,
+    'syncState' => 'local_only', 'businessName' => 'Lite Shop', 'address' => null, 'phone' => null, 'receiptFooter' => null, 'currency' => 'KES',
+    'paperWidthMm' => 58, 'chemistFeatures' => true, 'expiryWarningDays' => 90];
+check($nativePush('business_settings', $chemistSettings)['status'] === 200, 'Could not turn Chemist features on.');
+$listedOn = $liteListed();
+check(!isset($listedOn[$gadget['id']]) && isset($listedOn[$widget['id']]),
+    'With Chemist features on, the lite till was offered a prescription-only medicine (or lost another product).');
+// ... and a lite sale of one is refused, all of it (the cash sale of a Widget and a Gadget, as new records).
+$freshSale = static function (array $changes): array {
+    $json = json_encode($changes);
+    foreach ($changes as $change) {
+        $h = bin2hex(random_bytes(16));
+        $json = str_replace($change['payload']['id'], substr($h, 0, 8) . '-' . substr($h, 8, 4) . '-4' . substr($h, 13, 3) . '-8' . substr($h, 17, 3) . '-' . substr($h, 20, 12), $json);
+        if ($change['table_name'] === 'sales') {
+            $json = str_replace($change['payload']['saleNumber'], 'CHEM-' . substr($h, 0, 10), $json);
+        }
+    }
+    return json_decode($json, true);
+};
+$beforeChemistSale = $liteStored();
+$prescriptionSale = $litePush($asLite($freshSale($cashChanges)));
+check($prescriptionSale['status'] === 422 && str_contains((string) ($prescriptionSale['body']['message'] ?? ''), 'prescription-only medicine'),
+    'A lite sale of a prescription-only medicine was accepted: ' . $prescriptionSale['raw']);
+check($liteStored() === $beforeChemistSale, 'Part of a refused prescription sale was stored.');
+// An older till saving the business details keeps the switch on.
+$olderSettings = array_merge($chemistSettings, ['updatedAt' => $chemistStamp(4), 'businessName' => 'Lite Shop Renamed']);
+unset($olderSettings['chemistFeatures'], $olderSettings['expiryWarningDays']);
+check($nativePush('business_settings', $olderSettings)['status'] === 200, 'Could not record the older till\'s business details.');
+check(($storedPayload('lite-shop-native-owner', $nativeRevision)['chemistFeatures'] ?? null) === true, 'Saving the business details on an older till switched Chemist features off.');
+check(!isset($liteListed()[$gadget['id']]), 'The lite till was offered the medicine after an older till saved the business details.');
+// What a till that ran an older version meanwhile asks for once it updates: what the shop knows of the new fields.
+$chemistKnown = static function (string $table, array $auth, int $after = 0) use ($baseUrl): array {
+    $ch = curl_init($baseUrl . '?' . http_build_query(['action' => 'chemist_fields', 'table' => $table, 'after' => $after]));
+    curl_setopt_array($ch, [CURLOPT_HTTPHEADER => array_merge(['Accept: application/json'], $auth), CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 20]);
+    $raw = curl_exec($ch);
+    $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    return ['status' => $status, 'body' => json_decode((string) $raw, true), 'raw' => $raw];
+};
+$packLine = ['id' => '00000000-0000-4000-8000-00000000c4e2', 'createdAt' => $chemistStamp(), 'updatedAt' => $chemistStamp(), 'deletedAt' => null, 'syncState' => 'local_only',
+    'saleId' => '00000000-0000-4000-8000-00000000c4e3', 'productId' => $gadget['id'], 'itemName' => 'Gadget', 'quantity' => 2, 'unitPriceCents' => 18000,
+    'costPriceCents' => 0, 'lineTotalCents' => 36000, 'packName' => 'Strip', 'packUnits' => 10];
+check($nativePush('sale_items', $packLine)['status'] === 200, 'Could not record a pack line.');
+$knownProducts = $chemistKnown('products', $liteOwnerAuth);
+$knownGadget = null;
+foreach ($knownProducts['body']['records'] ?? [] as $record) {
+    if ($record['id'] === $gadget['id']) {
+        $knownGadget = $record;
+    }
+}
+check($knownProducts['status'] === 200 && ($knownGadget['prescriptionOnly'] ?? null) === true && ($knownGadget['packs'] ?? null) === $chemistPacks,
+    'The shop did not tell an updated till the product\'s Chemist fields: ' . $knownProducts['raw']);
+check(count($knownProducts['body']['records']) === 1, 'Products without Chemist fields were listed: ' . $knownProducts['raw']);
+$knownSettings = $chemistKnown('business_settings', $liteOwnerAuth)['body']['records'] ?? [];
+check(count($knownSettings) === 1 && $knownSettings[0]['id'] === $chemistSettings['id'] && $knownSettings[0]['chemistFeatures'] === true && $knownSettings[0]['expiryWarningDays'] === 90,
+    'The shop did not tell an updated till the switch: ' . json_encode($knownSettings));
+$knownLines = $chemistKnown('sale_items', $liteOwnerAuth);
+check($knownLines['status'] === 200 && $knownLines['body']['records'] === [['id' => $packLine['id'], 'packName' => 'Strip', 'packUnits' => 10]] && $knownLines['body']['next'] === null,
+    'The shop did not tell an updated till its pack lines (and only those): ' . $knownLines['raw']);
+check($chemistKnown('stock_movements', $liteOwnerAuth)['body']['records'] === [], 'Stock without a batch was listed.');
+check($chemistKnown('categories', $liteOwnerAuth)['status'] === 422, 'A table without Chemist fields was asked about.');
+check($chemistKnown('products', $liteAuth)['status'] === 403, 'A lite till was given the Chemist fields.');
+check($chemistKnown('products', [])['status'] === 401, 'The Chemist fields were readable with no key.');
+check($chemistKnown('products', $ownerAuth)['body']['records'] === [], 'Another shop was told this shop\'s Chemist fields.');
+// Switched off again: the same sale goes through (and the rest of this run sees the shop as before).
+check($nativePush('business_settings', array_merge($chemistSettings, ['updatedAt' => $chemistStamp(5), 'chemistFeatures' => false]))['status'] === 200,
+    'Could not turn Chemist features off.');
+check(isset($liteListed()[$gadget['id']]), 'With Chemist features off again, the product stayed hidden.');
+$allowedSale = $litePush($asLite($freshSale($cashChanges)));
+check($allowedSale['status'] === 200, 'With Chemist features off, the lite sale was refused: ' . $allowedSale['raw']);
+check($nativePush('products', array_merge($marked, ['updatedAt' => $chemistStamp(6), 'retailPriceCents' => $newer['retailPriceCents'], 'prescriptionOnly' => false, 'packs' => null]))['status'] === 200,
+    'Could not put the product back.');
 // ---- lite_report: the shop's Reports for the lite till ----------------------------------------------------------
 check(request($baseUrl, 'lite_report', 'GET', null, $liteOwnerAuth)['status'] === 403, 'A normal device was given the lite report.');
 check(request($baseUrl, 'lite_report', 'GET', null, [])['status'] === 401, 'The lite report was readable with no key.');

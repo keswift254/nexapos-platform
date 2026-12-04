@@ -225,8 +225,10 @@ final class LiteReport
             foreach ($items as $item) {
                 $quantity = (int) ($item['quantity'] ?? 0);
                 $cost += $quantity * (int) ($item['costPriceCents'] ?? 0);
-                // A refund's lines are negative; they are listed as what went back ("Soda x2").
-                $names[] = (string) ($item['itemName'] ?? '') . ' x' . (($sale['saleType'] ?? '') === 'refund' ? -$quantity : $quantity);
+                // A refund's lines are negative; they are listed as what went back ("Soda x2"). A line of packs (Chemist
+                // features) names the pack, as the apps do: "Panadol Strip (10) x2".
+                $pack = isset($item['packName'], $item['packUnits']) ? ' ' . $item['packName'] . ' (' . (int) $item['packUnits'] . ')' : '';
+                $names[] = (string) ($item['itemName'] ?? '') . $pack . ' x' . (($sale['saleType'] ?? '') === 'refund' ? -$quantity : $quantity);
             }
 
             // Every paid sale, refunds included (their negative lines and total take the margin back).

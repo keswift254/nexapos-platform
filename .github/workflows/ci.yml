@@ -78,6 +78,8 @@ jobs:
         run: php tests/verify_smtp_client.php
       - name: Verify the M-Pesa SMS reader (payments received are read, everything else is dropped)
         run: php tests/verify_mpesa_sms.php
+      - name: Verify Chemist features on the shop server (older tills never wipe them, lite till rules)
+        run: php tests/verify_chemist_fields.php
       - name: Verify initial sync snapshots
         run: php tests/integration/sync_snapshot.php
       - name: Support chat and ticket emails

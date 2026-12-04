@@ -17,6 +17,7 @@ use Platform\Core\Auth;
 use Platform\Core\Database;
 use Platform\Core\InviteCode;
 use Platform\Services\PaystackClient;
+use Platform\Services\ChemistFields;
 use Platform\Services\LiteCatalog;
 use Platform\Services\LiteReport;
 use Platform\Services\LiteSale;
@@ -83,7 +84,10 @@ final class RevisionClash extends \RuntimeException
     }
 }
 
-/** True when a re-sent revision matches the stored one, ignoring device-local fields. */
+/**
+ * True when a re-sent revision matches the stored one, ignoring device-local fields and the Chemist features fields (see
+ * ChemistFields: a copy may know them when another does not).
+ */
 function revisionPayloadsMatch(string $tableName, $stored, array $incoming): bool
 {
     if (!is_array($stored)) {
@@ -92,7 +96,7 @@ function revisionPayloadsMatch(string $tableName, $stored, array $incoming): boo
     foreach (DEVICE_LOCAL_PAYLOAD_FIELDS[$tableName] ?? [] as $field) {
         unset($stored[$field], $incoming[$field]);
     }
-    return $stored == $incoming;
+    return ChemistFields::withoutThem($tableName, $stored) == ChemistFields::withoutThem($tableName, $incoming);
 }
 
 function jsonResponse(array $payload, int $status = 200): void
@@ -1959,6 +1963,12 @@ if ($action === 'push_changes' && $method === 'POST') {
         WHERE shop_id = ? AND device_id = ? AND channel = \'native\' AND status != \'disabled\'
         LIMIT 1
     ');
+    $previousRevision = $pdo->prepare('
+        SELECT payload FROM sync_changes
+        WHERE shop_id = ? AND table_name = ? AND row_id = ?
+        ORDER BY id DESC
+        LIMIT 1
+    ');
 
     $pdo->beginTransaction();
     try {
@@ -2002,7 +2012,8 @@ if ($action === 'push_changes' && $method === 'POST') {
                 }
             }
             try {
-                SyncGuard::check($newChanges, (string) $client['device_id'], $storedRow, $storedItems, $refundsOf);
+                SyncGuard::check($newChanges, (string) $client['device_id'], $storedRow, $storedItems, $refundsOf,
+                    ChemistFields::shopHasThemOn($pdo, (int) $client['shop_id']));
             } catch (SyncGuardViolation $violation) {
                 throw new \RuntimeException($violation->getMessage());
             }
@@ -2087,6 +2098,16 @@ if ($action === 'push_changes' && $method === 'POST') {
                 }
                 continue;
             }
+            if (ChemistFields::needsCarry($tableName, $payload)) {
+                // From a till running an app older than 1.0.100: keep the Chemist features fields it does not know.
+                $previousRevision->execute([$client['shop_id'], $tableName, $rowId]);
+                $previousJson = $previousRevision->fetchColumn();
+                $previous = is_string($previousJson) ? json_decode($previousJson, true) : null;
+                $carried = ChemistFields::carryForward($tableName, $payload, is_array($previous) ? $previous : null);
+                if ($carried !== $payload) {
+                    $encodedPayload = json_encode($carried, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+                }
+            }
             $insert->execute([
                 $client['shop_id'], $tableName, $rowId, $sourceDeviceId, $localRev, $updatedAt,
                 $encodedPayload,
@@ -2122,6 +2143,22 @@ if ($action === 'push_changes' && $method === 'POST') {
     }
 
     jsonResponse(['success' => true, 'count' => count($changes), 'recommended_batch_size' => 200]);
+}
+
+// Chemist features (app 1.0.100): what the shop knows of the new fields, for a till that ran an older version while
+// others used them and so missed them (see ChemistFields::known). Asked once per till after it updates.
+if ($action === 'chemist_fields' && $method === 'GET') {
+    $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
+    if ($client['channel'] === 'lite') {
+        jsonResponse(['success' => false, 'message' => 'Not for lite tills.'], 403);
+    }
+    $table = (string) ($_GET['table'] ?? '');
+    if (!isset(ChemistFields::FIELDS[$table])) {
+        jsonResponse(['success' => false, 'message' => 'Unknown table.'], 422);
+    }
+    $known = ChemistFields::known($pdo, (int) $client['shop_id'], $table, max(0, (int) ($_GET['after'] ?? 0)));
+    jsonResponse(['success' => true, 'table' => $table, 'records' => $known['records'], 'next' => $known['next']]);
 }
 
 if ($action === 'lan_sync_credentials' && $method === 'GET') {

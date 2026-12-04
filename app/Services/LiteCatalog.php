@@ -19,7 +19,9 @@ use PDO;
  *    device id (SyncService._applyWithLastWriteWins), never "the one that arrived last";
  *  - a deleted record is not listed;
  *  - a product's stock is the sum of its stock movements (SyncService._recomputeStockQty); the
- *    stockQty inside a product record is not synced and is never used.
+ *    stockQty inside a product record is not synced and is never used;
+ *  - with Settings > Chemist features on, a prescription-only medicine is left out: the lite till cannot record the
+ *    prescription the main till asks for (and the sync guard refuses a lite sale of one).
  *
  * Read-only. Everything is bounded by one cursor (the newest sync id at the start), returned so a later
  * refresh can ask what changed since.
@@ -78,8 +80,25 @@ final class LiteCatalog
             $stock[(string) $sum['product_id']] = (int) $sum['quantity'];
         }
 
+        $business = null;
+        $chemistOn = false;
+        foreach ($byTable['business_settings'] as $b) {
+            $business = [
+                'businessName' => (string) ($b['businessName'] ?? ''),
+                'address' => isset($b['address']) ? (string) $b['address'] : null,
+                'phone' => isset($b['phone']) ? (string) $b['phone'] : null,
+                'receiptFooter' => isset($b['receiptFooter']) ? (string) $b['receiptFooter'] : null,
+                'currency' => (string) ($b['currency'] ?? 'KES'),
+                'paperWidthMm' => (int) ($b['paperWidthMm'] ?? 58),
+            ];
+            $chemistOn = ($b['chemistFeatures'] ?? null) === true;
+        }
+
         $products = [];
         foreach ($byTable['products'] as $p) {
+            if ($chemistOn && ($p['prescriptionOnly'] ?? null) === true) {
+                continue;
+            }
             $products[] = [
                 'id' => (string) $p['id'],
                 'sku' => (string) ($p['sku'] ?? ''),
@@ -118,18 +137,6 @@ final class LiteCatalog
         $roles = [];
         foreach ($byTable['roles'] as $r) {
             $roles[] = ['id' => (string) $r['id'], 'name' => (string) ($r['name'] ?? '')];
-        }
-
-        $business = null;
-        foreach ($byTable['business_settings'] as $b) {
-            $business = [
-                'businessName' => (string) ($b['businessName'] ?? ''),
-                'address' => isset($b['address']) ? (string) $b['address'] : null,
-                'phone' => isset($b['phone']) ? (string) $b['phone'] : null,
-                'receiptFooter' => isset($b['receiptFooter']) ? (string) $b['receiptFooter'] : null,
-                'currency' => (string) ($b['currency'] ?? 'KES'),
-                'paperWidthMm' => (int) ($b['paperWidthMm'] ?? 58),
-            ];
         }
 
         return [

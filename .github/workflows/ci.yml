@@ -27,6 +27,10 @@ jobs:
       DB_PASS: root
       NEXAPOS_IGNORE_LOCAL_CONFIG: "1"
       PLATFORM_ADMIN_SECRET: integration-admin
+      # The tests register many devices from one address; tests/integration/run.php fills the counters itself to
+      # check the limits.
+      PLATFORM_REGISTRATIONS_PER_IP_PER_HOUR: "200"
+      PLATFORM_REGISTRATIONS_PER_HOUR: "400"
       PLATFORM_PAYSTACK_SECRET_KEY: integration-paystack-secret
       PLATFORM_PAYSTACK_API_BASE: http://127.0.0.1:8091
       TEST_PLATFORM_URL: http://127.0.0.1:8080/index.php

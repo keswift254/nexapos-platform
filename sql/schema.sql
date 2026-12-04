@@ -194,6 +194,15 @@ CREATE TABLE IF NOT EXISTS shop_invites (
 -- register_device is free/unlimited so client_id alone resets on
 -- request. Unbounded growth accepted at this project's real volume,
 -- same tradeoff already made for sync_changes below.
+-- Brand-new device registrations by network address, for register_device's limit (each one creates a shop).
+CREATE TABLE IF NOT EXISTS registration_attempts (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    ip_address VARCHAR(45) NOT NULL,
+    attempted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX (ip_address, attempted_at),
+    INDEX (attempted_at)
+);
+
 CREATE TABLE IF NOT EXISTS join_attempts (
     id INT AUTO_INCREMENT PRIMARY KEY,
     client_id INT NOT NULL,

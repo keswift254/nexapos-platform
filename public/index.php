@@ -1265,6 +1265,28 @@ if ($action === 'run_maintenance' && $method === 'POST') {
  * has no self-revoke guard (an admin isn't authenticating as a
  * device), so it can target any device in any shop.
  */
+/**
+ * Retires a shop's LAN key once a device leaves it (revoked, or moved to another shop). Every device of a shop
+ * encrypts its LAN sync with the one shop key (see lan_sync_credentials), so a removed till - a lost phone, a
+ * former employee's PC - would otherwise keep reading and writing the shop's data over the shop's Wi-Fi for good.
+ * The next device to ask lan_sync_credentials makes a new key; every device still in the shop asks at least every
+ * two minutes while it is online. A till that only ever reaches the shop over the LAN needs to be online once.
+ */
+function retireShopLanKey(PDO $pdo, int $shopId): void
+{
+    if ($shopId > 0) {
+        $pdo->prepare('UPDATE shops SET lan_sync_secret = NULL WHERE id = ?')->execute([$shopId]);
+    }
+}
+
+/** The shop a device (by its clients.id) belongs to, or 0. */
+function shopOfClient(PDO $pdo, int $clientId): int
+{
+    $stmt = $pdo->prepare('SELECT shop_id FROM clients WHERE id = ?');
+    $stmt->execute([$clientId]);
+    return (int) $stmt->fetchColumn();
+}
+
 if ($action === 'admin_revoke_device' && $method === 'POST') {
     $platformConfig = require __DIR__ . '/../config/platform.php';
     requireAdmin($platformConfig);
@@ -1279,6 +1301,7 @@ if ($action === 'admin_revoke_device' && $method === 'POST') {
     if ($update->rowCount() !== 1) {
         jsonResponse(['success' => false, 'message' => 'Device not found, or already disabled.'], 404);
     }
+    retireShopLanKey($pdo, shopOfClient($pdo, $clientId));
     jsonResponse(['success' => true]);
 }
 
@@ -1311,6 +1334,9 @@ if ($action === 'admin_revoke_device_by_device_id' && $method === 'POST') {
         UPDATE shops SET license_state = 'revoked', license_valid_until = NULL, license_checked_at = ?
         WHERE id = (SELECT shop_id FROM (SELECT shop_id FROM clients WHERE device_id = ? AND is_owner = 1) AS owner_shop)
     ")->execute([(int) floor(microtime(true) * 1000), $deviceId]);
+    $revokedShop = $pdo->prepare('SELECT shop_id FROM clients WHERE device_id = ?');
+    $revokedShop->execute([$deviceId]);
+    retireShopLanKey($pdo, (int) $revokedShop->fetchColumn());
     jsonResponse(['success' => true]);
 }
 
@@ -1370,6 +1396,7 @@ if ($action === 'admin_revoke_shop' && $method === 'POST') {
     }
     $update = $pdo->prepare("UPDATE clients SET status = 'disabled' WHERE shop_id = ? AND status != 'disabled'");
     $update->execute([$shopId]);
+    retireShopLanKey($pdo, $shopId);
     jsonResponse(['success' => true, 'devices_revoked' => $update->rowCount()]);
 }
 
@@ -1452,11 +1479,24 @@ if ($action === 'register_device' && $method === 'POST') {
                     $pdo->rollBack();
                     jsonResponse(['success' => false, 'message' => 'registration_secret is required.'], 422);
                 }
+                // Anyone may call this and each new device creates a shop: a limit per network address and in all.
+                // A device getting its own registration back (above) is never counted.
+                $registrationIp = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+                $perIp = $pdo->prepare('SELECT COUNT(*) FROM registration_attempts WHERE ip_address = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+                $perIp->execute([$registrationIp]);
+                $overall = $pdo->query('SELECT COUNT(*) FROM registration_attempts WHERE attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+                if ((int) $perIp->fetchColumn() >= max(1, (int) ($platformConfig['registrations_per_ip_per_hour'] ?? 30))
+                    || (int) $overall->fetchColumn() >= max(1, (int) ($platformConfig['registrations_per_hour'] ?? 600))) {
+                    $pdo->rollBack();
+                    header('Retry-After: 900');
+                    jsonResponse(['success' => false, 'message' => 'Too many new devices were set up from this connection just now. Please try again in a little while.'], 429);
+                }
                 $registrationSecretHash = hash('sha256', $registrationSecret);
                 $pdo->exec('INSERT INTO shops () VALUES ()');
                 $shopId = (int) $pdo->lastInsertId();
                 $insert = $pdo->prepare('INSERT INTO clients (device_id, device_label, api_key_hash, registration_secret_hash, shop_id, is_owner, channel) VALUES (?, ?, ?, ?, ?, 1, ?)');
                 $insert->execute([$deviceId, $deviceLabel, $apiKeyHash, $registrationSecretHash, $shopId, $channel]);
+                $pdo->prepare('INSERT INTO registration_attempts (ip_address, attempted_at) VALUES (?, UTC_TIMESTAMP())')->execute([$registrationIp]);
             }
             $pdo->commit();
             break;
@@ -1657,6 +1697,8 @@ if ($action === 'leave_shop' && $method === 'POST') {
         $newShopId = (int) $pdo->lastInsertId();
         $update = $pdo->prepare('UPDATE clients SET shop_id = ?, is_owner = 1 WHERE id = ?');
         $update->execute([$newShopId, $client['id']]);
+        // The device left: the shop it left gets a new LAN key (see retireShopLanKey).
+        retireShopLanKey($pdo, (int) $client['shop_id']);
         $pdo->commit();
     } catch (\Throwable $e) {
         if ($pdo->inTransaction()) {
@@ -1739,6 +1781,7 @@ if ($action === 'revoke_device' && $method === 'POST') {
     if ($update->rowCount() !== 1) {
         jsonResponse(['success' => false, 'message' => 'Device not found, or already disabled.'], 404);
     }
+    retireShopLanKey($pdo, (int) $client['shop_id']);
     jsonResponse(['success' => true]);
 }
 

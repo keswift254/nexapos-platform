@@ -190,6 +190,20 @@ check($ownerLan['status'] === 200 && $joinedLan['status'] === 200
     && strlen((string) base64_decode((string) $ownerLan['body']['secret'], true)) === 32
     && $ownerLan['body']['secret'] === $joinedLan['body']['secret'],
     'Native peers in one shop must receive the same 256-bit LAN key.');
+// A removed device must not keep the shop's LAN key: removing it retires the key, the shop's devices get a new one,
+// and the removed device gets none.
+$lanSecret = static fn (string $key): ?string => request($baseUrl, 'lan_sync_credentials', 'GET', null, ['Authorization: Bearer ' . $key])['body']['secret'] ?? null;
+check(request($baseUrl, 'revoke_device', 'POST', ['client_id' => $joinedClientId], ['Authorization: Bearer ' . $ownerKey])['status'] === 200,
+    'Could not revoke the joined device for the LAN key check.');
+$rotatedLan = $lanSecret($ownerKey);
+check($rotatedLan !== null && strlen((string) base64_decode($rotatedLan, true)) === 32 && $rotatedLan !== $ownerLan['body']['secret'],
+    'Removing a device did not give the shop a new LAN key.');
+check($lanSecret($ownerKey) === $rotatedLan, 'The new LAN key changed again without another removal.');
+check(request($baseUrl, 'lan_sync_credentials', 'GET', null, ['Authorization: Bearer ' . $joinedKey])['status'] === 403,
+    'A removed device was still given LAN credentials.');
+$pdo->prepare('UPDATE clients SET status = ? WHERE id = ?')->execute([$joinedStatusBefore, $joinedClientId]);
+check($lanSecret($joinedKey) === $rotatedLan, 'A device back in the shop did not get the shop\'s current LAN key.');
+$ownerLan['body']['secret'] = $rotatedLan;
 
 // The shop's license, as its main device reports it and joined devices follow it.
 $viewOf = static fn (string $key): array => request($baseUrl, 'client_status', 'GET', null, ['Authorization: Bearer ' . $key])['body'];
@@ -236,9 +250,12 @@ check($report($browserReporter['body']['api_key'], ['state' => 'active'])['statu
 $revokeOwner = register($baseUrl, 'license-revoke-owner', 'native');
 $revokeKey = $revokeOwner['body']['api_key'];
 check($report($revokeKey, ['state' => 'active', 'valid_until' => $until])['status'] === 200, 'Could not report for the revoke fixture.');
+check($lanSecret($revokeKey) !== null, 'The revoke fixture got no LAN key.');
 $asAdmin = static fn (string $action, array $body): array => request($baseUrl, $action, 'POST', $body, ['X-Admin-Secret: ' . $adminSecret]);
 check($asAdmin('admin_revoke_device_by_device_id', ['device_id' => 'license-revoke-owner'])['status'] === 200, 'Could not revoke the fixture device.');
 $revokedShop = (int) $pdo->query("SELECT shop_id FROM clients WHERE device_id = 'license-revoke-owner'")->fetchColumn();
+check($pdo->query("SELECT lan_sync_secret FROM shops WHERE id = $revokedShop")->fetchColumn() === null,
+    'A device revoked from the dashboard left its shop\'s LAN key in place.');
 $row = $pdo->query("SELECT license_state, license_valid_until FROM shops WHERE id = $revokedShop")->fetch();
 check($row['license_state'] === 'revoked' && $row['license_valid_until'] === null, 'A license revoke did not mark the shop revoked.');
 check($asAdmin('admin_restore_device_by_device_id', ['device_id' => 'license-revoke-owner'])['status'] === 200, 'Could not restore the fixture device.');
@@ -348,11 +365,16 @@ $crossShopRelay['payload']['createdByDeviceId'] = 'other-shop-native';
 $crossShopRelay['payload']['localRev'] = 1;
 check(request($baseUrl, 'push_changes', 'POST', ['changes' => [$crossShopRelay]], ['Authorization: Bearer ' . $ownerKey])['status'] === 422,
     'A relay attributed to a device from another shop was accepted.');
+$lanBeforeLeave = $lanSecret($ownerKey);
 $joinedLeave = request($baseUrl, 'leave_shop', 'POST', [], ['Authorization: Bearer ' . $joinedKey]);
 check($joinedLeave['status'] === 200, 'A non-owner device must be able to leave a shared shop safely.');
 $leftMembership = request($baseUrl, 'client_status', 'GET', null, ['Authorization: Bearer ' . $joinedKey]);
 check($leftMembership['status'] === 200 && ($leftMembership['body']['is_owner'] ?? false) === true,
     'A departed device must own its new empty shop.');
+$lanAfterLeave = $lanSecret($ownerKey);
+check($lanBeforeLeave !== null && $lanAfterLeave !== null && $lanAfterLeave !== $lanBeforeLeave,
+    'A device that left the shop still shares its LAN key: the shop did not get a new one.');
+check($lanSecret($joinedKey) !== $lanAfterLeave, 'The departed device was given the old shop\'s new LAN key.');
 
 $oversized = array_fill(0, 1001, []);
 $tooLarge = request($baseUrl, 'push_changes', 'POST', ['changes' => $oversized], ['Authorization: Bearer ' . $ownerKey]);
@@ -425,6 +447,7 @@ $pdo->prepare("INSERT INTO sync_changes (shop_id, table_name, row_id, device_id,
     ->execute([$ownerId, 1002, '2026-01-02T00:00:00Z', '{"id":"compact-row"}']);
 $pdo->prepare("INSERT INTO join_attempts (client_id, ip_address, attempted_at) VALUES (?, '127.0.0.2', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 10 DAY))")
     ->execute([$ownerId]);
+$pdo->exec("INSERT INTO registration_attempts (ip_address, attempted_at) VALUES ('198.51.100.20', DATE_SUB(UTC_TIMESTAMP(), INTERVAL 10 DAY))");
 $maintenance = new MaintenanceService($pdo, [
     'sync_history_retention_days' => 7,
     'join_attempt_retention_days' => 7,
@@ -436,6 +459,9 @@ $deleted = $maintenance->run();
 check($deleted['sync_changes'] === 1, 'Sync compaction did not delete exactly one superseded revision.');
 check((int) $pdo->query("SELECT COUNT(*) FROM sync_changes WHERE row_id = 'compact-row'")->fetchColumn() === 1, 'Sync compaction removed the latest row.');
 check($deleted['join_attempts'] >= 1, 'Old join attempts were not pruned.');
+check($deleted['registration_attempts'] >= 1
+    && (int) $pdo->query("SELECT COUNT(*) FROM registration_attempts WHERE ip_address = '198.51.100.20'")->fetchColumn() === 0,
+    'Old registration attempts were not pruned.');
 
 // Browser-POS channel gate: a browser-registered device must never
 // reach settlement/payout data, even as its own shop's owner (a
@@ -1170,6 +1196,39 @@ foreach ([['data' => base64_encode('<svg onload="alert(1)"></svg>')], ['data' =>
 }
 check(request($baseUrl, 'support_reply', 'POST', ['ticket_id' => $ticketId, 'message' => 'Too many', 'attachments' => array_fill(0, 5, ['data' => $png])], ['Authorization: Bearer ' . $supportKey])['status'] === 422, 'Too many photos accepted.');
 echo "Support photo access and validation tests passed.\n";
+
+// register_device needs no account and each new device creates a shop: new devices are limited per network address
+// and in all, per hour. A device getting its own registration back is never counted or refused.
+$perIpLimit = max(1, (int) (getenv('PLATFORM_REGISTRATIONS_PER_IP_PER_HOUR') ?: 30));
+$overallLimit = max(1, (int) (getenv('PLATFORM_REGISTRATIONS_PER_HOUR') ?: 600));
+$recentFrom = static fn (?string $ip): int => (int) ($ip === null
+    ? $pdo->query('SELECT COUNT(*) FROM registration_attempts WHERE attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)')->fetchColumn()
+    : $pdo->query('SELECT COUNT(*) FROM registration_attempts WHERE ip_address = ' . $pdo->quote($ip) . ' AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)')->fetchColumn());
+$fillAttempts = static function (string $ip, int $rows) use ($pdo): void {
+    for ($done = 0; $done < $rows; $done += 500) {
+        $values = implode(',', array_fill(0, min(500, $rows - $done), '(' . $pdo->quote($ip) . ', UTC_TIMESTAMP())'));
+        $pdo->exec("INSERT INTO registration_attempts (ip_address, attempted_at) VALUES $values");
+    }
+};
+$localIp = '127.0.0.1';
+$countedBefore = $recentFrom($localIp);
+check(register($baseUrl, 'limit-check-first')['status'] === 201, 'A new device could not register under the limit.');
+check($recentFrom($localIp) === $countedBefore + 1, 'A new registration was not counted.');
+check(request($baseUrl, 'register_device', 'POST', ['device_id' => 'limit-check-first', 'registration_secret' => 'secret-limit-check-first'])['status'] === 201
+    && $recentFrom($localIp) === $countedBefore + 1, 'A device getting its own registration back was counted as new.');
+$lastRealAttempt = (int) $pdo->query('SELECT COALESCE(MAX(id), 0) FROM registration_attempts')->fetchColumn();
+$fillAttempts($localIp, max(0, $perIpLimit - $recentFrom($localIp)));
+$overIp = register($baseUrl, 'limit-check-over-ip');
+check($overIp['status'] === 429, 'New devices from one address were not limited: ' . $overIp['status']);
+check((int) $pdo->query("SELECT COUNT(*) FROM clients WHERE device_id = 'limit-check-over-ip'")->fetchColumn() === 0, 'A refused registration still created a device.');
+check(request($baseUrl, 'register_device', 'POST', ['device_id' => 'limit-check-first', 'registration_secret' => 'secret-limit-check-first'])['status'] === 201,
+    'A device getting its own registration back was refused by the new-device limit.');
+$pdo->exec("DELETE FROM registration_attempts WHERE id > $lastRealAttempt");
+$fillAttempts('203.0.113.9', max(0, $overallLimit - $recentFrom(null)));
+check(register($baseUrl, 'limit-check-over-all')['status'] === 429, 'New devices were not limited in all.');
+$pdo->exec("DELETE FROM registration_attempts WHERE id > $lastRealAttempt");
+check(register($baseUrl, 'limit-check-after')['status'] === 201, 'Registration did not work again below the limits.');
+echo "Registration limit tests passed.\n";
 
 // "Manual Till/Paybill": the shop's payment inbox.
 require __DIR__ . '/payment_inbox.php';

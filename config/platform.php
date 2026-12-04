@@ -18,6 +18,10 @@ $config = [
     'sync_request_payload_limit_bytes' => (int) (getenv('PLATFORM_SYNC_REQUEST_LIMIT_BYTES') ?: 16777216),
     'sync_history_retention_days' => (int) (getenv('PLATFORM_SYNC_HISTORY_RETENTION_DAYS') ?: 90),
     'join_attempt_retention_days' => (int) (getenv('PLATFORM_JOIN_ATTEMPT_RETENTION_DAYS') ?: 7),
+    // register_device needs no account, and each new device creates a shop: at most this many new ones per network
+    // address, and in all, per hour (a shop setting up its tills does a handful; mobile networks share addresses).
+    'registrations_per_ip_per_hour' => (int) (getenv('PLATFORM_REGISTRATIONS_PER_IP_PER_HOUR') ?: 30),
+    'registrations_per_hour' => (int) (getenv('PLATFORM_REGISTRATIONS_PER_HOUR') ?: 600),
     'invite_retention_days' => (int) (getenv('PLATFORM_INVITE_RETENTION_DAYS') ?: 30),
     'maintenance_batch_size' => (int) (getenv('PLATFORM_MAINTENANCE_BATCH_SIZE') ?: 1000),
     'maintenance_max_batches' => (int) (getenv('PLATFORM_MAINTENANCE_MAX_BATCHES') ?: 10),

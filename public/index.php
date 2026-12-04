@@ -476,6 +476,32 @@ function nextPaymentNumber(PDO $pdo, int $shopId, string $reference): int
 }
 
 /**
+ * Stops here when the shop is on its free trial (LicenseCheck::onTrial), which is one device and cash only. [$what]:
+ * 'devices' (an invite code, or joining a shop) answers 409; 'payments' (M-Pesa prompt, card, till) answers 402. Both
+ * with reason 'trial' and words the app shows as they are - never 401/403, which the apps read as "this device was
+ * removed". Invites and joins ask the license server every time (rare, and a shop that has just started its trial must
+ * not slip through); payments trust a "no license" answer for LicenseCheck::TRIAL_RECHECK_SECONDS.
+ */
+function refuseDuringTrial(PDO $pdo, array $platformConfig, array $shop, string $what): void
+{
+    try {
+        $onTrial = (new LicenseCheck($pdo, $platformConfig))->onTrial($shop, $what === 'devices' ? 0 : LicenseCheck::TRIAL_RECHECK_SECONDS);
+    } catch (\Throwable $e) {
+        error_log('[nexapos_platform] Free trial check failed: ' . $e->getMessage());
+        return;
+    }
+    if (!$onTrial) {
+        return;
+    }
+    if ($what === 'devices') {
+        jsonResponse(['success' => false, 'status' => false, 'reason' => 'trial',
+            'message' => 'The free trial is for one device. Buy a license to use NexaPOS on more devices in this shop.'], 409);
+    }
+    jsonResponse(['success' => false, 'status' => false, 'reason' => 'trial',
+        'message' => 'During the free trial NexaPOS takes cash only. Buy a license to take M-Pesa and till payments.'], 402);
+}
+
+/**
  * Lazily creates this shop's IntaSend WORKING wallet on first use, so
  * collecting a payment never needs a separate "set up IntaSend" step the
  * way Paystack's subaccount does - see IntaSendClient::createWallet's
@@ -678,6 +704,7 @@ if ($action === 'payment_inbox_sources' && $method === 'GET') {
 // password of an administrator of the shop, checked here against the shop's own users - not just a device of the shop.
 if ($action === 'payment_inbox_add_source' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     $body = requestBody();
     try {
         $admin = PaymentInbox::requireAdmin($pdo, (int) $client['shop_id'], (string) ($body['user_id'] ?? ''), (string) ($body['password'] ?? ''));
@@ -725,6 +752,7 @@ if ($action === 'payment_inbox_check' && $method === 'GET') {
 // Uses a code on one sale (see PaymentInbox::claim).
 if ($action === 'payment_inbox_claim' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     $body = requestBody();
     $code = paymentInboxCode($body['code'] ?? '');
     $saleId = (string) ($body['sale_id'] ?? '');
@@ -1722,6 +1750,17 @@ if ($action === 'join_shop' && $method === 'POST') {
         jsonResponse(['success' => false, 'message' => 'This device already belongs to a shop with other devices.'], 409);
     }
 
+    // The free trial is for one device: joining a shop that is on its trial is refused - also with a code made before
+    // the license server could say so. Asked here, before the claim below: no network call inside its transaction.
+    $peek = $pdo->prepare('SELECT s.id AS shop_id, s.license_verified_state, s.license_verified_at
+        FROM shop_invites i JOIN shops s ON s.id = i.shop_id
+        WHERE i.code = ? AND i.used_at IS NULL AND i.expires_at > UTC_TIMESTAMP()');
+    $peek->execute([$code]);
+    $target = $peek->fetch(PDO::FETCH_ASSOC);
+    if ($target && (int) $target['shop_id'] !== (int) $client['shop_id']) {
+        refuseDuringTrial($pdo, $platformConfig, $target, 'devices');
+    }
+
     // Atomic claim: an UPDATE that only succeeds once, so two concurrent
     // redemptions of the same code can never both pass (no separate
     // SELECT-then-UPDATE race).
@@ -1822,6 +1861,8 @@ if ($action === 'generate_invite' && $method === 'POST') {
         jsonResponse(['success' => false, 'message' => 'Only the shop owner can invite devices.'], 403);
     }
     $platformConfig = require __DIR__ . '/../config/platform.php';
+    // The free trial is for one device: no invite code (and so no LAN invite either) while the shop is on it.
+    refuseDuringTrial($pdo, $platformConfig, $client, 'devices');
     $expiryMinutes = (int) $platformConfig['sync_invite_expiry_minutes'];
 
     $code = InviteCode::generate($pdo);
@@ -2281,6 +2322,7 @@ if ($action === 'pull_changes' && $method === 'GET') {
 if ($action === 'save_settlement_details' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
     refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     // Redirecting where a shop's real money gets paid out is far more
     // consequential than the sync access every joined device needs -
     // see clients.is_owner's schema comment for the full story. A
@@ -2487,6 +2529,7 @@ if ($action === 'list_banks' && $method === 'GET') {
 if ($action === 'initialize_transaction' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
     refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     // $client['status'] is a per-device fact (registration grace window,
     // admin disable - the latter already rejected inside requireClient)
     // and no longer means "settled" now that settlement is shop-scoped -
@@ -2556,6 +2599,7 @@ if ($action === 'initialize_transaction' && $method === 'POST') {
 if ($action === 'charge_mobile_money' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
     refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     if (empty($client['subaccount_code'])) {
         jsonResponse(['status' => false, 'message' => 'Complete payment settings before accepting Paystack payments.'], 422);
     }
@@ -2656,6 +2700,7 @@ if ($action === 'verify_transaction' && $method === 'GET') {
 if ($action === 'intasend_collect' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
     refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     $body = requestBody();
     $amount = (int) ($body['amount'] ?? 0);
     $reference = trim((string) ($body['reference'] ?? ''));

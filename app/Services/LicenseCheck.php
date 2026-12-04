@@ -24,6 +24,9 @@ use PDO;
  * Never blocked: a shop not checked yet, one whose last good check is older than STALE_HOURS (the license server was
  * unreachable - never punish a shop for that), and one inside the grace period (license_grace_days, counted from
  * when a check first found the problem).
+ *
+ * FREE TRIAL (owner, 2026-12-04): a device's free trial is 'trial' while it runs - a good state, never a license
+ * problem - but the shop is one device and cash only meanwhile, whatever the enforcement setting (onTrial()).
  */
 final class LicenseCheck
 {
@@ -32,6 +35,10 @@ final class LicenseCheck
     public const MAX_GRACE_DAYS = 90;
     /** A check older than this is not trusted to block anything. */
     public const STALE_HOURS = 72;
+    /** How long a payment trusts a shop's "no license" answer before asking whether it has started a free trial. */
+    public const TRIAL_RECHECK_SECONDS = 600;
+    /** The good states: a license, or a free trial that is still running. */
+    public const GOOD_STATES = ['active', 'trial'];
     private const BATCH = 400;
 
     public function __construct(private PDO $pdo, private array $config)
@@ -156,13 +163,14 @@ final class LicenseCheck
     /** Works out and stores one shop's verified license from what its devices hold. */
     private function record(int $shopId, array $clients, array $statuses): void
     {
-        $rank = ['none' => 0, 'revoked' => 1, 'expired' => 2, 'active' => 3];
+        // A running free trial is below a real license and above an ended one (an ended trial is 'none').
+        $rank = ['none' => 0, 'revoked' => 1, 'expired' => 2, 'trial' => 3, 'active' => 4];
         $best = ['state' => 'none', 'valid_until' => null, 'never_expires' => false, 'device' => null];
         $detail = [];
         foreach ($clients as $client) {
             $id = (string) $client['device_id'];
             $s = $statuses[$id];
-            $state = in_array($s['state'] ?? '', ['active', 'expired', 'revoked', 'none'], true) ? $s['state'] : 'none';
+            $state = in_array($s['state'] ?? '', array_keys($rank), true) ? $s['state'] : 'none';
             $until = is_string($s['valid_until'] ?? null) ? $s['valid_until'] : null;
             $never = $state === 'active' && ($s['never_expires'] ?? false) === true;
             $removed = $client['status'] === 'disabled';
@@ -185,7 +193,7 @@ final class LicenseCheck
         $this->pdo->prepare(
             "UPDATE shops SET license_verified_state = ?, license_verified_until = ?, license_verified_device = ?,
                  license_verified_detail = ?, license_verified_at = UTC_TIMESTAMP(), license_check_error = NULL,
-                 license_problem_since = CASE WHEN ? = 'active' THEN NULL ELSE COALESCE(license_problem_since, UTC_TIMESTAMP()) END
+                 license_problem_since = CASE WHEN ? IN ('active', 'trial') THEN NULL ELSE COALESCE(license_problem_since, UTC_TIMESTAMP()) END
              WHERE id = ?"
         )->execute([
             $best['state'], $best['never_expires'] ? null : $best['valid_until'], $best['device'],
@@ -208,7 +216,7 @@ final class LicenseCheck
             return null;
         }
         $state = (string) ($shop['license_verified_state'] ?? '');
-        if ($state === '' || $state === 'active') {
+        if ($state === '' || in_array($state, self::GOOD_STATES, true)) {
             return null;
         }
         $checkedAt = self::utc($shop['license_verified_at'] ?? null);
@@ -228,11 +236,47 @@ final class LicenseCheck
     public static function blockStarts(array $shop, array $settings): ?int
     {
         $state = (string) ($shop['license_verified_state'] ?? '');
-        if ($settings['mode'] === 'off' || $state === '' || $state === 'active') {
+        if ($settings['mode'] === 'off' || $state === '' || in_array($state, self::GOOD_STATES, true)) {
             return null;
         }
         $since = self::utc($shop['license_problem_since'] ?? null) ?? self::utc($shop['license_verified_at'] ?? null);
         return $since === null ? null : $since + (int) $settings['grace_days'] * 86400;
+    }
+
+    // --------------------------------------------------------------------------------------------------------------
+    // The free trial
+
+    /**
+     * Whether [$shop] (a row with shop_id and the shops.license_verified_* columns) is on its free trial right now: its
+     * best license is a free trial that is still running. While it is, the shop is ONE device and CASH only - no invite
+     * codes (so no second device, LAN included) and no payments through NexaPOS (M-Pesa prompt, card, till). Those are
+     * what a trial is, not enforcement of an unpaid license, so they apply whatever license_enforcement says.
+     *
+     * The license server is asked again first unless its last answer can be trusted: a licensed shop is never asked
+     * (a license always beats a trial); a shop on its trial always is (buying lifts the limits at once); any other shop
+     * when its last answer is older than [$recheckSeconds] (it may just have started a trial). If the license server
+     * cannot be reached, the limits are not applied - the app keeps to them on its own, and nothing is refused on a guess.
+     */
+    public function onTrial(array $shop, int $recheckSeconds): bool
+    {
+        $state = $shop['license_verified_state'] ?? null;
+        if ($state === 'active') {
+            return false;
+        }
+        $checkedAt = self::utc($shop['license_verified_at'] ?? null);
+        if ($state === 'trial' || $checkedAt === null || time() - $checkedAt >= $recheckSeconds) {
+            if ((string) ($this->config['license_api_url'] ?? '') === '') {
+                return false;
+            }
+            $result = $this->refresh([(int) $shop['shop_id']], 5);
+            if ($result['failed'] !== 0 || $result['checked'] !== 1) {
+                return false;
+            }
+            $read = $this->pdo->prepare('SELECT license_verified_state FROM shops WHERE id = ?');
+            $read->execute([(int) $shop['shop_id']]);
+            $state = $read->fetchColumn();
+        }
+        return $state === 'trial';
     }
 
     private static function utc($value): ?int

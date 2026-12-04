@@ -12,7 +12,10 @@ declare(strict_types=1);
 //    last good check is too old (an unreachable license server never punishes a shop);
 //  - "payments" refuses payment set-up and payment requests (402); "full" also stops the shop's devices RECEIVING each
 //    other's changes (503 + Retry-After) - uploads are always accepted, and client_status is never refused (the apps
-//    read a refusal there as "this device was removed").
+//    read a refusal there as "this device was removed");
+//  - the free trial (whatever the enforcement setting): one device and cash only - no invite code, no joining, no
+//    M-Pesa prompt, card or till payments (409 / 402, reason 'trial'); a running trial is never a license problem;
+//    buying lifts the limits at once; an unreachable license server lifts them too; a licensed shop is never asked.
 
 $stateFile = (string) getenv('FAKE_LICENSE_STATE');
 check($stateFile !== '', 'FAKE_LICENSE_STATE must name the fake license server\'s state file.');
@@ -65,6 +68,11 @@ $pdo->exec("UPDATE clients SET status = 'disabled' WHERE device_id = 'lic-c-old'
 // D: revoked.
 $dMain = register($baseUrl, 'lic-d-main')['body']['api_key'];
 [$shopA, $shopB, $shopC, $shopD] = array_map($shopOf, ['lic-a-main', 'lic-b-main', 'lic-c-main', 'lic-d-main']);
+// Making the invite codes above asked the license server about these shops (the free trial's one-device limit, see
+// the end of this file): start them unchecked, as the tests below expect.
+$pdo->exec("UPDATE shops SET license_verified_state = NULL, license_verified_until = NULL, license_verified_device = NULL,
+    license_verified_detail = NULL, license_verified_at = NULL, license_problem_since = NULL, license_check_error = NULL
+    WHERE id IN ($shopA, $shopB, $shopC, $shopD)");
 $licenses([
     'lic-a-till' => $active('2030-01-01 00:00:00'),
     'lic-c-main' => ['state' => 'expired', 'valid_until' => '2025-01-01 00:00:00', 'never_expires' => false, 'licenses' => 2],
@@ -196,7 +204,74 @@ $licenses([], true);
 $pdo->exec("UPDATE shops SET license_verified_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 7 HOUR) WHERE id = $shopB");
 check($as($bMain, 'client_status')['status'] === 200, 'client_status failed because the license server did.');
 
+// ---- the free trial: one device and cash only, whatever the enforcement setting -----------------------------------------
+check($admin('admin_license_settings', 'POST', ['mode' => 'off', 'grace_days' => 14])['status'] === 200, 'Could not switch enforcement off.');
+$trial = static fn (): array => ['state' => 'trial', 'valid_until' => gmdate('Y-m-d H:i:s', time() + 3 * 3600), 'never_expires' => false, 'licenses' => 1];
+$pay = static fn (string $ref): array => ['amount' => 100, 'reference' => $ref, 'email' => 'a@b.co'];
+$tMain = register($baseUrl, 'lic-t-main')['body']['api_key'];
+$shopT = $shopOf('lic-t-main');
+// With no license yet the shop may make a code (the license server is asked first) ...
+$licenses([]);
+$early = $as($tMain, 'generate_invite', 'POST', []);
+check($early['status'] === 200 && $fakeCalls() === 1, 'A shop with no license was refused an invite code, or the license server was not asked first: ' . $early['raw']);
+// ... but once its trial runs, nobody joins with it, and it makes no more.
+$licenses(['lic-t-main' => $trial()]);
+$tTill = register($baseUrl, 'lic-t-till')['body']['api_key'];
+$join = $as($tTill, 'join_shop', 'POST', ['invite_code' => $early['body']['code']]);
+check($join['status'] === 409 && ($join['body']['reason'] ?? '') === 'trial' && str_contains((string) $join['body']['message'], 'free trial')
+    && $shopOf('lic-t-till') !== $shopT, 'A device joined a shop on its free trial: ' . $join['raw']);
+$invite = $as($tMain, 'generate_invite', 'POST', []);
+check($invite['status'] === 409 && ($invite['body']['reason'] ?? '') === 'trial' && str_contains((string) $invite['body']['message'], 'free trial'),
+    'A shop on its free trial was given an invite code: ' . $invite['raw']);
+$t = $shopRow($shopT);
+check($t['verified_state'] === 'trial' && $t['verified_valid_until'] !== null && $t['problem_since'] === null && $t['block_starts_at'] === null
+    && $t['blocked_payments'] === false && $t['blocked_sync'] === false, 'A running free trial was recorded as a license problem: ' . json_encode($t));
+foreach (['initialize_transaction' => $pay('lic-t-1'), 'charge_mobile_money' => ['amount' => 100, 'reference' => 'lic-t-2', 'phone' => '0712345678'],
+          'intasend_collect' => ['amount' => 100, 'reference' => 'lic-t-3', 'phone_number' => '254712345678'],
+          'save_settlement_details' => ['business_name' => 'T', 'settlement_type' => 'bank', 'bank_code' => '01', 'account_number' => '1'],
+          'payment_inbox_add_source' => ['user_id' => 'u', 'password' => 'p', 'label' => 'Till phone'],
+          'payment_inbox_claim' => ['code' => 'ABC123', 'sale_id' => 'sale-1', 'sale_number' => '1']] as $payAction => $payBody) {
+    $refused = $as($tMain, $payAction, 'POST', $payBody);
+    check($refused['status'] === 402 && ($refused['body']['reason'] ?? '') === 'trial' && str_contains((string) $refused['body']['message'], 'cash only'),
+        "$payAction was not refused (402, cash only) during the free trial: " . $refused['raw']);
+}
+// What a shop on its trial still does - record and upload sales, receive, ask its status - even with enforcement at its strictest.
+check($admin('admin_license_settings', 'POST', ['mode' => 'full', 'grace_days' => 0])['status'] === 200, 'Could not switch to full.');
+check($as($tMain, 'push_changes', 'POST', ['changes' => [$change('lic-t-main', 910001)]])['status'] === 200, 'A shop on its free trial could not upload.');
+check($as($tMain, 'pull_changes')['status'] === 200, 'A shop on its free trial was refused its changes (a trial is not a license problem).');
+check($as($tMain, 'client_status')['status'] === 200, 'client_status was refused during the free trial.');
+check($admin('admin_license_settings', 'POST', ['mode' => 'off', 'grace_days' => 14])['status'] === 200, 'Could not switch enforcement off.');
+// The license server cannot be reached: nothing is refused on a guess (the app keeps to the trial's limits by itself).
+$licenses([], true);
+$down = $as($tMain, 'initialize_transaction', 'POST', $pay('lic-t-4'));
+check($down['status'] === 422 && $fakeCalls() === 1, 'A payment was refused for the free trial while the license server could not be reached: ' . $down['raw']);
+check($as($tMain, 'generate_invite', 'POST', [])['status'] === 200, 'An invite code was refused for the free trial while the license server could not be reached.');
+// Buying lifts the limits at once (a shop on its trial is asked every time): payments, and the code made before.
+$licenses(['lic-t-main' => $active('2030-06-01 00:00:00')]);
+$bought = $as($tMain, 'initialize_transaction', 'POST', $pay('lic-t-5'));
+check($bought['status'] === 422 && $fakeCalls() === 1, 'A shop that bought a license during its trial was still held to cash only: ' . $bought['raw']);
+$joined = $as($tTill, 'join_shop', 'POST', ['invite_code' => $early['body']['code']]);
+check($joined['status'] === 200 && $shopOf('lic-t-till') === $shopT && $shopRow($shopT)['verified_state'] === 'active',
+    'A shop that bought a license could not add a device: ' . $joined['raw']);
+// A licensed shop is never asked about a trial.
+$licenses(['lic-a-till' => $active('2030-01-01 00:00:00')]);
+check($as($aMain, 'generate_invite', 'POST', [])['status'] === 200 && $as($aMain, 'initialize_transaction', 'POST', $pay('lic-a-2'))['status'] === 422
+    && $fakeCalls() === 0, 'A licensed shop was asked about a free trial, or refused.');
+// Payments trust a "no license" answer for a few minutes, then ask (the shop may have started a trial); invites always ask.
+$uMain = register($baseUrl, 'lic-u-main')['body']['api_key'];
+$shopU = $shopOf('lic-u-main');
+$licenses([]);
+check($admin('admin_license_check', 'POST', ['shop_id' => $shopU])['body']['check']['checked'] === 1 && $shopRow($shopU)['verified_state'] === 'none', 'Could not check shop U.');
+$licenses(['lic-u-main' => $trial()]);
+check($as($uMain, 'initialize_transaction', 'POST', $pay('lic-u-1'))['status'] === 422 && $fakeCalls() === 0,
+    'A payment asked the license server again about a "no license" answer only minutes old.');
+$pdo->exec("UPDATE shops SET license_verified_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 11 MINUTE) WHERE id = $shopU");
+$late = $as($uMain, 'initialize_transaction', 'POST', $pay('lic-u-2'));
+check($late['status'] === 402 && ($late['body']['reason'] ?? '') === 'trial' && $fakeCalls() === 1, 'A shop that started its free trial after its last check was not found out: ' . $late['raw']);
+$pdo->exec("UPDATE shops SET license_verified_state = 'none', license_verified_at = UTC_TIMESTAMP() WHERE id = $shopU");
+check($as($uMain, 'generate_invite', 'POST', [])['status'] === 409 && $fakeCalls() === 2, 'An invite code did not ask the license server first.');
+
 // Leave enforcement off for whatever runs after this.
 check($admin('admin_license_settings', 'POST', ['mode' => 'off', 'grace_days' => 14])['status'] === 200, 'Could not switch enforcement back off.');
 $licenses([]);
-echo "License check tests passed: the license server's word per shop (any active device, not a removed one), mismatches flagged, nothing refused while off, unchecked, in grace or stale; payments 402, receiving 503, uploads and client_status never refused.\n";
+echo "License check tests passed: the license server's word per shop (any active device, not a removed one), mismatches flagged, nothing refused while off, unchecked, in grace or stale; payments 402, receiving 503, uploads and client_status never refused; the free trial one device and cash only, lifted by buying or an unreachable license server.\n";

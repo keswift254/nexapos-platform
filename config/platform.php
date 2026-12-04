@@ -22,6 +22,14 @@ $config = [
     // address, and in all, per hour (a shop setting up its tills does a handful; mobile networks share addresses).
     'registrations_per_ip_per_hour' => (int) (getenv('PLATFORM_REGISTRATIONS_PER_IP_PER_HOUR') ?: 30),
     'registrations_per_hour' => (int) (getenv('PLATFORM_REGISTRATIONS_PER_HOUR') ?: 600),
+    // Where the sync server asks what licenses its shops' devices hold (LicenseCheck), and the secret it asks with
+    // (empty: the admin secret, the same value both servers have today).
+    'license_api_url' => getenv('PLATFORM_LICENSE_API_URL') ?: 'https://license.nexapos.cc/index.php',
+    'license_api_secret' => getenv('PLATFORM_LICENSE_API_SECRET') ?: '',
+    'license_check_timeout' => (int) (getenv('PLATFORM_LICENSE_CHECK_TIMEOUT') ?: 15),
+    // A shop's license is checked again when it is older than this (client_status, report_shop_license; and every
+    // night with the maintenance run).
+    'license_check_max_age_hours' => (int) (getenv('PLATFORM_LICENSE_CHECK_MAX_AGE_HOURS') ?: 6),
     'invite_retention_days' => (int) (getenv('PLATFORM_INVITE_RETENTION_DAYS') ?: 30),
     'maintenance_batch_size' => (int) (getenv('PLATFORM_MAINTENANCE_BATCH_SIZE') ?: 1000),
     'maintenance_max_batches' => (int) (getenv('PLATFORM_MAINTENANCE_MAX_BATCHES') ?: 10),

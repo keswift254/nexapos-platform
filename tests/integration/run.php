@@ -1232,3 +1232,6 @@ echo "Registration limit tests passed.\n";
 
 // "Manual Till/Paybill": the shop's payment inbox.
 require __DIR__ . '/payment_inbox.php';
+
+// The shop's license as the license server knows it, and what is refused without one.
+require __DIR__ . '/license_check.php';

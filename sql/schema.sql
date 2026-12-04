@@ -39,7 +39,24 @@ CREATE TABLE IF NOT EXISTS shops (
     license_state VARCHAR(16) NULL,
     license_valid_until DATETIME NULL,
     license_checked_at BIGINT NULL,
+    -- The shop's license as the LICENSE SERVER knows it (LicenseCheck): the best license any active device of the
+    -- shop holds, which device that is, what every device holds (JSON), when it was checked, since when it has not been
+    -- active (the grace period counts from there), and why the last check could not be made.
+    license_verified_state VARCHAR(16) NULL,
+    license_verified_until DATETIME NULL,
+    license_verified_device VARCHAR(64) NULL,
+    license_verified_detail TEXT NULL,
+    license_verified_at DATETIME NULL,
+    license_problem_since DATETIME NULL,
+    license_check_error VARCHAR(255) NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Switches the vendor sets from the dashboard (license_enforcement: off | payments | full; license_grace_days).
+CREATE TABLE IF NOT EXISTS platform_settings (
+    name VARCHAR(64) PRIMARY KEY,
+    value VARCHAR(255) NOT NULL,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS clients (

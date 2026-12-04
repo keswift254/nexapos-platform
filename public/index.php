@@ -33,6 +33,7 @@ use Platform\Services\SupportAttachments;
 use Platform\Services\MpesaSms;
 use Platform\Services\PaymentInbox;
 use Platform\Services\PaymentInboxRefusal;
+use Platform\Services\LicenseCheck;
 
 /**
  * The 10 SyncedColumns tables on the phone (see _syncedTableNames in
@@ -396,6 +397,49 @@ function requireAdmin(array $platformConfig): void
     $expected = (string) $platformConfig['admin_secret'];
     if ($expected === '' || !hash_equals($expected, $secret)) {
         jsonResponse(['success' => false, 'message' => 'Invalid or missing admin secret.'], 401);
+    }
+}
+
+/**
+ * Stops here when the shop's license, as the license server knows it, is not active and the vendor has switched
+ * enforcement on (see LicenseCheck). [$what]: 'payments' answers 402; 'sync' answers 503 with Retry-After, which every
+ * app version and the Lite till treat as "try again later" - never 401/403, which the apps read as "this device was
+ * removed". Uploads (push_changes) are never refused: nothing a till records is lost.
+ */
+function refuseWithoutLicense(PDO $pdo, array $client, string $what): void
+{
+    static $settings = null;
+    try {
+        $settings ??= LicenseCheck::settings($pdo);
+    } catch (\Throwable $e) {
+        // The settings cannot be read (the table is not there yet): nothing is enforced.
+        error_log('[nexapos_platform] License settings unreadable: ' . $e->getMessage());
+        return;
+    }
+    $why = LicenseCheck::refusal($client, $settings, $what);
+    if ($why === null) {
+        return;
+    }
+    if ($what === 'sync') {
+        header('Retry-After: 3600');
+        jsonResponse(['success' => false, 'status' => false, 'reason' => 'license_required', 'message' => $why], 503);
+    }
+    jsonResponse(['success' => false, 'status' => false, 'reason' => 'license_required', 'message' => $why], 402);
+}
+
+/** Checks the shop's license with the license server again when the last check is older than the configured age. */
+function refreshShopLicenseIfOld(PDO $pdo, array $platformConfig, array $client, int $timeoutSeconds): void
+{
+    $checkedAt = $client['license_verified_at'] ?? null;
+    $maxAge = max(1, (int) ($platformConfig['license_check_max_age_hours'] ?? 6)) * 3600;
+    $at = is_string($checkedAt) ? strtotime($checkedAt . ' UTC') : false;
+    if ($at !== false && time() - $at < $maxAge) {
+        return;
+    }
+    try {
+        (new LicenseCheck($pdo, $platformConfig))->refresh([(int) $client['shop_id']], $timeoutSeconds);
+    } catch (\Throwable $e) {
+        error_log('[nexapos_platform] License check failed: ' . $e->getMessage());
     }
 }
 
@@ -1400,6 +1444,36 @@ if ($action === 'admin_revoke_shop' && $method === 'POST') {
     jsonResponse(['success' => true, 'devices_revoked' => $update->rowCount()]);
 }
 
+/**
+ * The vendor's license check (see LicenseCheck): every shop with what its main device says, what the license server
+ * says, which device holds the license, and whether - and from when - anything would be refused.
+ */
+if ($action === 'admin_license_report' && $method === 'GET') {
+    requireAdmin($platformConfig);
+    jsonResponse(['success' => true] + (new LicenseCheck($pdo, $platformConfig))->report());
+}
+
+/** Checks every shop (or one: {"shop_id": n}) with the license server now, then answers the report. */
+if ($action === 'admin_license_check' && $method === 'POST') {
+    requireAdmin($platformConfig);
+    $shopId = (int) (requestBody()['shop_id'] ?? 0);
+    $check = new LicenseCheck($pdo, $platformConfig);
+    $result = $check->refresh($shopId > 0 ? [$shopId] : null);
+    jsonResponse(['success' => true, 'check' => $result] + $check->report());
+}
+
+/** Switches enforcement: {"mode": "off" | "payments" | "full", "grace_days": 0-90}. */
+if ($action === 'admin_license_settings' && $method === 'POST') {
+    requireAdmin($platformConfig);
+    $body = requestBody();
+    try {
+        LicenseCheck::saveSettings($pdo, (string) ($body['mode'] ?? ''), is_int($body['grace_days'] ?? null) ? $body['grace_days'] : -1);
+    } catch (InvalidArgumentException $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], 422);
+    }
+    jsonResponse(['success' => true, 'settings' => LicenseCheck::settings($pdo)]);
+}
+
 if ($action === 'register_device' && $method === 'POST') {
     $body = requestBody();
     $deviceId = trim((string) ($body['device_id'] ?? ''));
@@ -2013,6 +2087,7 @@ if ($action === 'lan_sync_credentials' && $method === 'GET') {
 
 if ($action === 'start_sync_snapshot' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     $snapshot = SyncSnapshot::start($pdo, $client);
     if (!empty($snapshot['building'])) {
         // Not an error: the app shows this text and asks again in a few seconds.
@@ -2031,6 +2106,7 @@ if ($action === 'discard_sync_snapshot' && $method === 'POST') {
 
 if ($action === 'pull_sync_snapshot' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     $snapshot = SyncSnapshot::page($pdo, $client, (string) ($_GET['snapshot_id'] ?? ''), max(0, (int) ($_GET['after'] ?? 0)));
     if ($snapshot === null) jsonResponse(['success' => false, 'message' => 'Initial sync snapshot expired. Retry to resume with a fresh snapshot.'], 410);
     jsonResponse(['success' => true] + $snapshot);
@@ -2041,6 +2117,7 @@ if ($action === 'pull_sync_snapshot' && $method === 'GET') {
 // instead of making the iPad pull and merge the shop's whole sync history.
 if ($action === 'lite_catalog' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     if ($client['channel'] !== 'lite') {
         jsonResponse(['success' => false, 'message' => 'The shop catalog view is only for lite tills.'], 403);
     }
@@ -2058,6 +2135,7 @@ if ($action === 'lite_catalog' && $method === 'GET') {
 // time and sends it as UTC instants (sales) and plain dates (expenses); this only compares.
 if ($action === 'lite_report' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     if ($client['channel'] !== 'lite') {
         jsonResponse(['success' => false, 'message' => 'The shop report view is only for lite tills.'], 403);
     }
@@ -2087,6 +2165,7 @@ if ($action === 'lite_report' && $method === 'GET') {
 // offer a refund of a sale that any device of the shop made. Read-only.
 if ($action === 'lite_sale' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     if ($client['channel'] !== 'lite') {
         jsonResponse(['success' => false, 'message' => 'The shop sale view is only for lite tills.'], 403);
     }
@@ -2106,6 +2185,7 @@ if ($action === 'lite_sale' && $method === 'GET') {
 // `bounds` are their edges as UTC instants and `dates` the same edges as plain dates (one more edge than periods).
 if ($action === 'lite_dashboard' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     if ($client['channel'] !== 'lite') {
         jsonResponse(['success' => false, 'message' => 'The shop dashboard view is only for lite tills.'], 403);
     }
@@ -2136,6 +2216,7 @@ if ($action === 'lite_dashboard' && $method === 'GET') {
 
 if ($action === 'pull_changes' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     $since = max(0, (int) ($_GET['since'] ?? 0));
 
     $stmt = $pdo->prepare('
@@ -2167,6 +2248,7 @@ if ($action === 'pull_changes' && $method === 'GET') {
 
 if ($action === 'save_settlement_details' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'payments');
     // Redirecting where a shop's real money gets paid out is far more
     // consequential than the sync access every joined device needs -
     // see clients.is_owner's schema comment for the full story. A
@@ -2237,6 +2319,9 @@ if ($action === 'save_settlement_details' && $method === 'POST') {
 
 if ($action === 'client_status' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    // Never refused for the license (the apps read a refusal here as "this device was removed"): it only keeps the
+    // shop's license check fresh, briefly, when it is old.
+    refreshShopLicenseIfOld($pdo, $platformConfig, $client, 5);
     // A browser client never sees where a shop's money actually goes -
     // not even read-only, not even as the shop's own owner (see
     // save_settlement_details' matching gate and clients.channel's
@@ -2331,6 +2416,9 @@ if ($action === 'report_shop_license' && $method === 'POST') {
         WHERE id = ? AND (license_checked_at IS NULL OR license_checked_at <= ?)
     ');
     $update->execute([$state, $validUntil, $checkedAt, $client['shop_id'], $checkedAt]);
+    // What the main device says is kept for its joined devices; what counts for the platform is asked of the license
+    // server itself (LicenseCheck) - at most every few hours per shop.
+    refreshShopLicenseIfOld($pdo, $platformConfig, $client, 8);
     jsonResponse(['success' => true]);
 }
 
@@ -2366,6 +2454,7 @@ if ($action === 'list_banks' && $method === 'GET') {
 
 if ($action === 'initialize_transaction' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'payments');
     // $client['status'] is a per-device fact (registration grace window,
     // admin disable - the latter already rejected inside requireClient)
     // and no longer means "settled" now that settlement is shop-scoped -
@@ -2443,6 +2532,7 @@ if ($action === 'initialize_transaction' && $method === 'POST') {
  */
 if ($action === 'charge_mobile_money' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'payments');
     if (empty($client['subaccount_code'])) {
         jsonResponse(['status' => false, 'message' => 'Complete payment settings before accepting Paystack payments.'], 422);
     }
@@ -2549,6 +2639,7 @@ if ($action === 'verify_transaction' && $method === 'GET') {
  */
 if ($action === 'intasend_collect' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'payments');
     $body = requestBody();
     $amount = (int) ($body['amount'] ?? 0);
     $reference = trim((string) ($body['reference'] ?? ''));

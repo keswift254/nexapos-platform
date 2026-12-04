@@ -31,6 +31,10 @@ jobs:
       # check the limits.
       PLATFORM_REGISTRATIONS_PER_IP_PER_HOUR: "200"
       PLATFORM_REGISTRATIONS_PER_HOUR: "400"
+      # A stand-in license server (tests/integration/fake_license_router.php) the license check asks; the tests write
+      # what it answers into this file.
+      PLATFORM_LICENSE_API_URL: http://127.0.0.1:8092/index.php
+      FAKE_LICENSE_STATE: /tmp/nexapos-fake-licenses.json
       PLATFORM_PAYSTACK_SECRET_KEY: integration-paystack-secret
       PLATFORM_PAYSTACK_API_BASE: http://127.0.0.1:8091
       TEST_PLATFORM_URL: http://127.0.0.1:8080/index.php
@@ -50,6 +54,7 @@ jobs:
       - name: Start test servers
         run: |
           PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:8091 tests/integration/fake_paystack_router.php > /tmp/paystack.log 2>&1 &
+          php -S 127.0.0.1:8092 tests/integration/fake_license_router.php > /tmp/license.log 2>&1 &
           PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:8080 -t public public/index.php > /tmp/platform.log 2>&1 &
           for attempt in {1..30}; do
             curl --silent --fail "$TEST_PLATFORM_URL?action=health" && exit 0

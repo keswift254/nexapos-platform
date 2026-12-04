@@ -444,6 +444,38 @@ function refreshShopLicenseIfOld(PDO $pdo, array $platformConfig, array $client,
 }
 
 /**
+ * The next number for the email Paystack is given for one of this shop's payments (s<shop>-<number>@nexapos.cc, see
+ * PaystackClient::customerEmail). Handed out one at a time from shop_payment_numbers - the row is locked while it is
+ * counted up - so every payment gets its own number, also when two tills start one at the same moment and when a prompt
+ * that failed is sent again. The first time a shop needs one it carries on from the shop's payments so far, so the
+ * addresses already used by the old running count are not handed out again. Only a label: if the number cannot be had
+ * it is made from the payment's own reference instead, and a payment is never stopped for it.
+ */
+function nextPaymentNumber(PDO $pdo, int $shopId, string $reference): int
+{
+    try {
+        $bump = $pdo->prepare('UPDATE shop_payment_numbers SET last_number = LAST_INSERT_ID(last_number + 1) WHERE shop_id = ?');
+        $bump->execute([$shopId]);
+        if ($bump->rowCount() !== 1) {
+            $pdo->prepare('INSERT IGNORE INTO shop_payment_numbers (shop_id, last_number)
+                SELECT ?, COUNT(*) FROM transactions t JOIN clients c ON c.id = t.client_id WHERE c.shop_id = ?')
+                ->execute([$shopId, $shopId]);
+            $bump->execute([$shopId]);
+        }
+        if ($bump->rowCount() === 1) {
+            $number = (int) $pdo->query('SELECT LAST_INSERT_ID()')->fetchColumn();
+            if ($number > 0) {
+                return $number;
+            }
+        }
+        error_log('[nexapos_platform] No payment number for shop ' . $shopId . '.');
+    } catch (\Throwable $e) {
+        error_log('[nexapos_platform] Could not number the shop\'s payment: ' . $e->getMessage());
+    }
+    return crc32($reference) % 1000000;
+}
+
+/**
  * Lazily creates this shop's IntaSend WORKING wallet on first use, so
  * collecting a payment never needs a separate "set up IntaSend" step the
  * way Paystack's subaccount does - see IntaSendClient::createWallet's
@@ -2480,18 +2512,9 @@ if ($action === 'initialize_transaction' && $method === 'POST') {
     $metadata = ['client_id' => $client['id'], 'device_label' => $client['device_label'], 'source' => 'NexaPOS'];
 
     // $email is the shop's shared default (every app sends it). Paystack blocks a business that
-    // sends one address for all its payments, so it is replaced by a per-customer / per-payment one:
-    // s<shop>-<this shop's running payment number>. The number is only a label - if the count
-    // cannot be read it is derived from the reference instead, and it never stops a payment.
-    try {
-        $countStmt = $pdo->prepare('SELECT COUNT(*) FROM transactions t JOIN clients c ON c.id = t.client_id WHERE c.shop_id = ?');
-        $countStmt->execute([(int) $client['shop_id']]);
-        $paymentNumber = (int) $countStmt->fetchColumn() + 1;
-    } catch (\Throwable $e) {
-        error_log('[nexapos_platform] Could not count the shop\'s payments: ' . $e->getMessage());
-        $paymentNumber = crc32($reference) % 1000000;
-    }
-    $paystackEmail = PaystackClient::customerEmail((int) $client['shop_id'], $paymentNumber, trim((string) ($body['customer_phone'] ?? '')));
+    // sends one address for all its payments, so it is replaced by the payment's own:
+    // s<shop>-<the payment's number> - never the customer's phone number (owner, 2026-12-05).
+    $paystackEmail = PaystackClient::customerEmail((int) $client['shop_id'], nextPaymentNumber($pdo, (int) $client['shop_id'], $reference));
 
     try {
         $result = (new PaystackClient())->initializeTransaction($amount, $reference, $paystackEmail, $currency, $client['subaccount_code'], $metadata, ($body['return_to_app'] ?? false) === true, ($body['return_to'] ?? '') === 'web', ($body['return_to'] ?? '') === 'lite');
@@ -2565,15 +2588,8 @@ if ($action === 'charge_mobile_money' && $method === 'POST') {
     }
 
     $metadata = ['client_id' => $client['id'], 'device_label' => $client['device_label'], 'source' => 'NexaPOS'];
-    try {
-        $countStmt = $pdo->prepare('SELECT COUNT(*) FROM transactions t JOIN clients c ON c.id = t.client_id WHERE c.shop_id = ?');
-        $countStmt->execute([(int) $client['shop_id']]);
-        $paymentNumber = (int) $countStmt->fetchColumn() + 1;
-    } catch (\Throwable $e) {
-        error_log('[nexapos_platform] Could not count the shop\'s payments: ' . $e->getMessage());
-        $paymentNumber = crc32($reference) % 1000000;
-    }
-    $paystackEmail = PaystackClient::customerEmail((int) $client['shop_id'], $paymentNumber, $phone);
+    // The payment's own address, s<shop>-<the payment's number> - never the customer's phone number.
+    $paystackEmail = PaystackClient::customerEmail((int) $client['shop_id'], nextPaymentNumber($pdo, (int) $client['shop_id'], $reference));
 
     try {
         $result = (new PaystackClient())->chargeMpesa($amount, $reference, $paystackEmail, $currency, $client['subaccount_code'], $metadata, $phone);

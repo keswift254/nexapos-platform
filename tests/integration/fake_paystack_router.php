@@ -6,6 +6,11 @@ if ($path === '/transaction/initialize') {
     echo json_encode(['status' => true, 'data' => json_decode(file_get_contents('php://input'), true)]);
     return;
 }
+if ($path === '/charge') {
+    // An M-Pesa prompt: Paystack answers pay_offline; the payload is echoed so a test sees what Paystack was told.
+    echo json_encode(['status' => true, 'message' => 'Charge attempted', 'data' => ['status' => 'pay_offline'] + (json_decode(file_get_contents('php://input'), true) ?: [])]);
+    return;
+}
 if (preg_match('#/transaction/verify/([^/]+)$#', $path, $matches) === 1) {
     $reference = rawurldecode($matches[1]);
     echo json_encode([

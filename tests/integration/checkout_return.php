@@ -45,25 +45,19 @@ echo "Checkout callback tests passed; amount and subaccount preserved.\n";
 
 // The email Paystack sees: never the shop's shared one, valid, and distinct per customer / payment.
 $domain = '@' . Platform\Services\PaystackClient::CUSTOMER_EMAIL_DOMAIN;
-$email = static fn (int $shop, int $number, string $phone = ''): string => Platform\Services\PaystackClient::customerEmail($shop, $number, $phone);
+$email = static fn (int $shop, int $number): string => Platform\Services\PaystackClient::customerEmail($shop, $number);
 $emailCases = [
-    // [shop, running number, phone, expected address]
-    [7, 42, '', 's7-0042' . $domain],
-    [7, 5, '', 's7-0005' . $domain],
-    [12, 12345, '', 's12-12345' . $domain],
-    [7, 0, '', 's7-0000' . $domain],
-    // A phone number, when one is known, makes the address the customer's own (normalised).
-    [7, 42, '0712 345 678', '254712345678' . $domain],
-    [7, 43, '+254 712-345-678', '254712345678' . $domain],
-    [9, 1, '712345678', '254712345678' . $domain],
-    [7, 44, '08012345668', '08012345668' . $domain],
-    // Too short to be a phone number: treated as no phone at all.
-    [7, 45, '123', 's7-0045' . $domain],
+    // [shop, the payment's number, expected address] - never a phone number (owner, 2026-12-05).
+    [7, 42, 's7-0042' . $domain],
+    [7, 5, 's7-0005' . $domain],
+    [5, 81, 's5-0081' . $domain],
+    [12, 12345, 's12-12345' . $domain],
+    [7, 0, 's7-0000' . $domain],
 ];
-foreach ($emailCases as [$shop, $number, $phone, $expected]) {
-    $got = $email($shop, $number, $phone);
+foreach ($emailCases as [$shop, $number, $expected]) {
+    $got = $email($shop, $number);
     if ($got !== $expected) {
-        throw new RuntimeException("Shop $shop payment $number phone '$phone' gave $got, expected $expected.");
+        throw new RuntimeException("Shop $shop payment $number gave $got, expected $expected.");
     }
     if (filter_var($got, FILTER_VALIDATE_EMAIL) === false || strlen(explode('@', $got)[0]) > 64) {
         throw new RuntimeException("Not a valid address: $got");

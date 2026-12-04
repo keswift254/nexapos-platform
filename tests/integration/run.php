@@ -540,14 +540,66 @@ check(($plainInit['body']['data']['email'] ?? '') !== ($nativeInit['body']['data
 $parseNumber = static fn (array $response): ?int => preg_match('/^s\d+-(\d{4,})@nexapos\.cc$/', (string) ($response['body']['data']['email'] ?? ''), $m) === 1 ? (int) $m[1] : null;
 check($parseNumber($plainInit) !== null && $parseNumber($nativeInit) === $parseNumber($plainInit) + 1 && $parseNumber($webInit) === $parseNumber($nativeInit) + 1,
     'The per-payment email is not s<shop>-<running number>, counting up: ' . json_encode([$plainInit['body']['data']['email'] ?? null, $nativeInit['body']['data']['email'] ?? null, $webInit['body']['data']['email'] ?? null]));
+// Never the customer's phone number (owner, 2026-12-05): every payment has its own number, the same customer's too.
 $phoneInit = $initializeAs(['customer_phone' => '0712 345 678']);
 $phoneInitAgain = $initializeAs(['customer_phone' => '+254712345678']);
-check(($phoneInit['body']['data']['email'] ?? '') === '254712345678@nexapos.cc'
-    && ($phoneInitAgain['body']['data']['email'] ?? '') === ($phoneInit['body']['data']['email'] ?? ''),
-    'The same customer phone must always give the same address: ' . $phoneInit['raw']);
+check($parseNumber($phoneInit) === $parseNumber($webInit) + 1 && $parseNumber($phoneInitAgain) === $parseNumber($phoneInit) + 1
+    && !str_contains((string) ($phoneInit['body']['data']['email'] ?? ''), '712345678')
+    && !str_contains((string) ($phoneInitAgain['body']['data']['email'] ?? ''), '712345678'),
+    'A customer phone number reached the address, or two payments shared one: ' . json_encode([$phoneInit['body']['data']['email'] ?? null, $phoneInitAgain['body']['data']['email'] ?? null]));
 $spoofInit = $initializeAs(['return_to' => 'https://evil.example/steal', 'callback_url' => 'https://evil.example/steal']);
 check($spoofInit['status'] === 200 && !isset($spoofInit['body']['data']['callback_url']),
     'A client-supplied return address reached Paystack: ' . $spoofInit['raw']);
+// The M-Pesa prompt: the same per-payment address, from the same count - never the phone the prompt goes to.
+$promptAs = static fn (string $phone): array => request($baseUrl, 'charge_mobile_money', 'POST', [
+    'amount' => 5000, 'currency' => 'KES', 'reference' => 'PROMPT-' . bin2hex(random_bytes(4)), 'phone' => $phone,
+], ['Authorization: Bearer ' . $nativeOwner['body']['api_key']]);
+$prompt = $promptAs('0712 345 678');
+$promptAgain = $promptAs('0712 345 678');
+check($prompt['status'] === 200 && $promptAgain['status'] === 200
+    && $parseNumber($prompt) === $parseNumber($spoofInit) + 1 && $parseNumber($promptAgain) === $parseNumber($prompt) + 1
+    && !str_contains((string) ($prompt['body']['data']['email'] ?? ''), '712345678'),
+    'The M-Pesa prompt was not given its own s<shop>-<number> address: ' . json_encode([$prompt['raw'], $promptAgain['raw']]));
+// A shop numbered for the first time carries on after its payments so far (the old running count), so an address used
+// before is not handed out again.
+$controlShop = (int) $pdo->query("SELECT shop_id FROM clients WHERE device_id = 'native-owner-device'")->fetchColumn();
+$pdo->prepare('DELETE FROM shop_payment_numbers WHERE shop_id = ?')->execute([$controlShop]);
+$paidSoFar = $pdo->prepare('SELECT COUNT(*) FROM transactions t JOIN clients c ON c.id = t.client_id WHERE c.shop_id = ?');
+$paidSoFar->execute([$controlShop]);
+$paidSoFar = (int) $paidSoFar->fetchColumn();
+$firstNumbered = $initializeAs([]);
+check($paidSoFar >= 8 && $parseNumber($firstNumbered) === $paidSoFar + 1,
+    "A shop's first numbered payment did not follow its $paidSoFar earlier ones: " . $firstNumbered['raw']);
+check(($firstNumbered['body']['data']['email'] ?? '') === sprintf('s%d-%04d@nexapos.cc', $controlShop, $paidSoFar + 1),
+    'The address is not s<shop>-<number> for this shop: ' . $firstNumbered['raw']);
+// Many payments at once from two tills of the shop: no number twice.
+$numbers = [];
+$handles = [];
+$multi = curl_multi_init();
+for ($i = 0; $i < 8; $i++) {
+    $handle = curl_init($baseUrl . '?action=initialize_transaction');
+    curl_setopt_array($handle, [
+        CURLOPT_POST => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Authorization: Bearer ' . $nativeOwner['body']['api_key']],
+        CURLOPT_POSTFIELDS => json_encode(['email' => 'buyer@example.com', 'amount' => 5000, 'currency' => 'KES', 'reference' => 'PARALLEL-' . $i . '-' . bin2hex(random_bytes(4))]),
+    ]);
+    curl_multi_add_handle($multi, $handle);
+    $handles[] = $handle;
+}
+do {
+    $status = curl_multi_exec($multi, $running);
+    if ($running) {
+        curl_multi_select($multi);
+    }
+} while ($running && $status === CURLM_OK);
+foreach ($handles as $handle) {
+    $numbers[] = $parseNumber(['body' => json_decode((string) curl_multi_getcontent($handle), true) ?: []]);
+    curl_multi_remove_handle($multi, $handle);
+}
+curl_multi_close($multi);
+check(!in_array(null, $numbers, true) && count(array_unique($numbers)) === 8,
+    'Payments started at the same moment shared a number: ' . json_encode($numbers));
 
 // Support tickets: a real round trip, not just "the route exists" (the
 // separate verify-production-1.0.57.yml workflow only checks for a 401/403

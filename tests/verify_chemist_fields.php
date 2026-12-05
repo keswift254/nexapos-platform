@@ -206,9 +206,16 @@ foreach ([
     check($why !== null && str_contains($why, 'cannot record prescriptions, packs or batches'),
         "A lite record with $table.$field set was accepted: " . var_export($why, true));
 }
-// The lite till does not record a line's price type (1.0.101, the app only): a lite line with one is not what it writes.
-$why = guard(edited($asApp, 'sale_items', static fn (array $p): array => $p + ['priceType' => 'retail']), $device, $shop, true);
-check($why !== null && str_contains($why, 'unexpected priceType'), 'A lite sale line with a price type was accepted: ' . var_export($why, true));
+// A line's price type (1.0.101): the app writes it on each product line, and mixes them only on its own till. A lite till
+// writes none; a line with one is at the sale's own price, never on a manual line, never on a refund line.
+$withType = static fn (string $type): callable => static fn (array $p): array => $p + ['priceType' => $type];
+check(guard(edited($asApp, 'sale_items', $withType('retail')), $device, $shop, true) === null,
+    'A retail sale with its lines marked retail, as the app writes it, was refused: ' . guard(edited($asApp, 'sale_items', $withType('retail')), $device, $shop, true));
+$why = guard(edited($asApp, 'sale_items', $withType('wholesale')), $device, $shop, true);
+check($why !== null && str_contains($why, "every line of a lite till's sale is at the sale's price"),
+    'A lite retail sale with wholesale lines was accepted: ' . var_export($why, true));
+$why = guard(edited($asApp, 'sale_items', $withType('bulk')), $device, $shop, true);
+check($why !== null && str_contains($why, 'priceType is not one of'), 'A line with an unknown price type was accepted: ' . var_export($why, true));
 
 // A refund of a line sold by the pack.
 $refunds = scenarios('refund_scenarios.json');
@@ -232,6 +239,15 @@ check($why !== null && str_contains($why, 'sold by the pack - refund it on the m
     'A lite refund of a line sold by the pack was accepted: ' . var_export($why, true));
 $why = guard($refundChanges, $refundDevice, $packShop, false);
 check($why !== null && str_contains($why, 'sold by the pack'), 'A lite refund of a pack line was accepted with the switch off.');
+$why = guard(edited($refundChanges, 'sale_items', $withType('retail')), $refundDevice, $refundShop, true);
+check($why !== null && str_contains($why, 'a refund line records no price type'), 'A refund line with a price type was accepted: ' . var_export($why, true));
+$manualSale = $refunds['refund_manual_item'];
+$manualChanges = $manualSale['stages'][0]['changes'];
+check(guard($manualChanges, $manualSale['context']['deviceId'], newShop($manualSale['context']), true) === null,
+    'The fixture sale with a manual line was refused.');
+$why = guard(edited($manualChanges, 'sale_items', static fn (array $p): array => ['priceType' => 'retail'] + $p),
+    $manualSale['context']['deviceId'], newShop($manualSale['context']), true);
+check($why !== null && str_contains($why, 'a manual line has no price type'), 'A manual line with a price type was accepted: ' . var_export($why, true));
 
 // ---- 4. the lite report ------------------------------------------------------------------------------------------
 $reportSale = ['id' => 'a', 'createdAt' => '2026-11-12T10:00:00.000000Z', 'updatedAt' => '2026-11-12T10:00:00.000000Z', 'deletedAt' => null,

@@ -56,10 +56,13 @@ final class SyncGuard
     private const REFUND_ROLE_IDS = ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'];
     private const MAX_REFUND_REASON = 200;
 
-    /** Fields the app only writes on a refund (null or absent on every other record), and the Chemist features ones. */
+    /**
+     * Fields the app only writes on a refund (null or absent on every other record), the Chemist features ones, and a sale
+     * line's price type (app 1.0.101: the price it was sold at, 'retail' or 'wholesale'; absent on a lite till's lines).
+     */
     private const OPTIONAL_KEYS = [
         'sales' => ['refundOfSaleId', 'refundReason', 'patientName', 'prescriberName', 'prescriptionNumber'],
-        'sale_items' => ['refundOfItemId', 'packName', 'packUnits'],
+        'sale_items' => ['refundOfItemId', 'packName', 'packUnits', 'priceType'],
         'stock_movements' => ['batchNumber', 'expiryDate'],
     ];
 
@@ -295,6 +298,13 @@ final class SyncGuard
         if ($i['productId'] === null && $i['unitPriceCents'] < 1) {
             self::fail("$label: a manual line needs a price.");
         }
+        // The price a product line was sold at (app 1.0.101); a manual line has its own price, so none.
+        if (($i['priceType'] ?? null) !== null) {
+            if ($i['productId'] === null) {
+                self::fail("$label: a manual line has no price type.");
+            }
+            self::member($i['priceType'], self::SALE_TYPES, "$label priceType");
+        }
     }
 
     private static function checkPayment(array $p, string $label): void
@@ -416,6 +426,10 @@ final class SyncGuard
         foreach ($items as $itemId => $item) {
             $claimed['sale_items'][$itemId] = true;
             $subtotal += $item['lineTotalCents'];
+            // Only the app mixes retail and wholesale lines in one sale; every line of a lite till's sale is at its price.
+            if (($item['priceType'] ?? null) !== null && $item['priceType'] !== $sale['saleType']) {
+                self::fail("Sale {$sale['saleNumber']}: {$item['itemName']} is at the {$item['priceType']} price in a {$sale['saleType']} sale - every line of a lite till's sale is at the sale's price.");
+            }
             if ($item['productId'] !== null) {
                 $product = $stored('products', $item['productId']);
                 if ($product === null || ($product['deletedAt'] ?? null) !== null) {
@@ -539,6 +553,10 @@ final class SyncGuard
         self::int($i['lineTotalCents'], -self::MAX_CENTS, 0, "$label lineTotalCents");
         if ($i['lineTotalCents'] !== $i['unitPriceCents'] * $i['quantity']) {
             self::fail("$label: the line total is not price times quantity.");
+        }
+        // A refund line gives back at the sale line's own price and records no price type (the app's refunds neither).
+        if (($i['priceType'] ?? null) !== null) {
+            self::fail("$label: a refund line records no price type.");
         }
     }
 

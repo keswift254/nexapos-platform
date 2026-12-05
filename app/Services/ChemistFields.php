@@ -7,7 +7,7 @@ namespace Platform\Services;
 use PDO;
 
 /**
- * The fields app 1.0.100's Chemist features add to existing sync records (no new tables: a record of any other table would
+ * The fields app 1.0.100's Chemist features (and 1.0.101's price type of a sale line) add to existing sync records (no new tables: a record of any other table would
  * make an older server refuse a device's whole upload). Tills running an older app version do not know them: they drop them
  * from what they pull and send records without them. So:
  *
@@ -32,7 +32,9 @@ final class ChemistFields
     public const FIELDS = [
         'products' => ['prescriptionOnly', 'packs'],
         'sales' => ['patientName', 'prescriberName', 'prescriptionNumber'],
-        'sale_items' => ['packName', 'packUnits'],
+        // priceType (app 1.0.101: 'retail' or 'wholesale', the price that line was sold at - one sale can mix them) is not a
+        // Chemist feature, but it is a field added to an existing record that older tills drop, so it follows the same rules.
+        'sale_items' => ['packName', 'packUnits', 'priceType'],
         'stock_movements' => ['batchNumber', 'expiryDate'],
         'business_settings' => ['chemistFeatures', 'expiryWarningDays'],
     ];

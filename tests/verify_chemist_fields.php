@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-// Chemist features (app 1.0.100) on the shop server, without a database:
+// Chemist features (app 1.0.100), and a sale line's price type (1.0.101), on the shop server, without a database:
 //  1. a re-sent revision that differs from the stored one only in these fields is the same revision (no clash, which
 //     would stall that till's whole upload queue): a till that updated re-sends an old revision with them, an older till
 //     re-sends one stored with them carried forward, a LAN relay rebuilds another till's revision from its own copy;
@@ -62,6 +62,13 @@ check(sameRevision('sales', $sale, $sale + ['patientName' => null, 'prescriberNa
 check(!sameRevision('sales', $sale, ['totalCents' => 1] + $sale + ['patientName' => null]), 'A sale re-sent with another total was accepted as the same.');
 $item = ['id' => 'i1', 'saleId' => 's1', 'quantity' => 2];
 check(sameRevision('sale_items', $item, $item + ['packName' => null, 'packUnits' => null]), 'A sale line re-sent after the update was a clash.');
+// 1.0.101: each line records the price it was sold at. A 1.0.100 till passing a 1.0.101 till's line on over the LAN
+// drops it; a till that updated re-sends its old lines without it.
+check(sameRevision('sale_items', $item + ['priceType' => 'wholesale'], $item + ['packName' => null, 'packUnits' => null]),
+    'A 1.0.101 sale line relayed by an older till was a clash.');
+check(sameRevision('sale_items', $item, $item + ['priceType' => 'retail']), 'A sale line re-sent with its price type was a clash.');
+check(!sameRevision('sale_items', $item + ['priceType' => 'wholesale'], ['quantity' => 3] + $item + ['priceType' => 'wholesale']),
+    'A sale line re-sent with another quantity was accepted as the same.');
 $movement = ['id' => 'm1', 'productId' => 'p1', 'quantity' => 10];
 check(sameRevision('stock_movements', $movement, $movement + ['batchNumber' => null, 'expiryDate' => null]),
     'A stock movement re-sent after the update was a clash.');
@@ -97,7 +104,8 @@ $settingsAfter = ChemistFields::carryForward('business_settings', ['businessName
     $settings + ['chemistFeatures' => true, 'expiryWarningDays' => 60]);
 check(($settingsAfter['chemistFeatures'] ?? null) === true && ($settingsAfter['expiryWarningDays'] ?? null) === 60,
     'Saving the business details on an older till switched Chemist features off.');
-check(!ChemistFields::needsCarry('sale_items', $item) && !ChemistFields::needsCarry('stock_movements', $movement),
+check(!ChemistFields::needsCarry('sale_items', $item) && !ChemistFields::needsCarry('stock_movements', $movement)
+    && ChemistFields::carryForward('sale_items', $item, $item + ['priceType' => 'retail']) === $item,
     'A record that never changes was looked at for carrying.');
 
 // ---- 3. the lite till --------------------------------------------------------------------------------------------
@@ -198,6 +206,9 @@ foreach ([
     check($why !== null && str_contains($why, 'cannot record prescriptions, packs or batches'),
         "A lite record with $table.$field set was accepted: " . var_export($why, true));
 }
+// The lite till does not record a line's price type (1.0.101, the app only): a lite line with one is not what it writes.
+$why = guard(edited($asApp, 'sale_items', static fn (array $p): array => $p + ['priceType' => 'retail']), $device, $shop, true);
+check($why !== null && str_contains($why, 'unexpected priceType'), 'A lite sale line with a price type was accepted: ' . var_export($why, true));
 
 // A refund of a line sold by the pack.
 $refunds = scenarios('refund_scenarios.json');

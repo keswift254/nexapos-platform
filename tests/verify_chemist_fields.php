@@ -104,6 +104,19 @@ $settingsAfter = ChemistFields::carryForward('business_settings', ['businessName
     $settings + ['chemistFeatures' => true, 'expiryWarningDays' => 60]);
 check(($settingsAfter['chemistFeatures'] ?? null) === true && ($settingsAfter['expiryWarningDays'] ?? null) === 60,
     'Saving the business details on an older till switched Chemist features off.');
+$receiptDetails = ['poBox' => '123-00100', 'email' => 'afya@example.com', 'receiptPaymentType' => 'paybill',
+    'receiptPaymentNumber' => '522522', 'receiptPaymentAccount' => '77', 'autoPrices' => false, 'costFactor' => 8000,
+    'wholesaleFactor' => 12000];
+$settingsFromOlder = ['businessName' => 'Afya'] + $settings;
+check(ChemistFields::needsCarry('business_settings', $settingsFromOlder), 'Business settings without the 2.1.5 fields were not looked at.');
+$carried215 = ChemistFields::carryForward('business_settings', $settingsFromOlder, $settings + $receiptDetails);
+foreach ($receiptDetails as $field => $value) {
+    check(array_key_exists($field, $carried215) && $carried215[$field] === $value,
+        "Saving the business details on an older till lost $field.");
+}
+$cleared = ['businessName' => 'Afya', 'poBox' => ''] + $settings;
+check(ChemistFields::carryForward('business_settings', $cleared, $settings + $receiptDetails)['poBox'] === '',
+    'A P.O. Box taken away on an up-to-date till was put back.');
 check(!ChemistFields::needsCarry('sale_items', $item) && !ChemistFields::needsCarry('stock_movements', $movement)
     && ChemistFields::carryForward('sale_items', $item, $item + ['priceType' => 'retail']) === $item,
     'A record that never changes was looked at for carrying.');

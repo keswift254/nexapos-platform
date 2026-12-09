@@ -36,7 +36,13 @@ final class ChemistFields
         // Chemist feature, but it is a field added to an existing record that older tills drop, so it follows the same rules.
         'sale_items' => ['packName', 'packUnits', 'priceType'],
         'stock_movements' => ['batchNumber', 'expiryDate'],
-        'business_settings' => ['chemistFeatures', 'expiryWarningDays'],
+        // app 2.1.5: the receipt's P.O. Box, email and payment details, and the Chemist pricing (whether the product form
+        // fills the cost and wholesale prices in, and the factors) - business settings fields older tills drop too.
+        'business_settings' => [
+            'chemistFeatures', 'expiryWarningDays',
+            'poBox', 'email', 'receiptPaymentType', 'receiptPaymentNumber', 'receiptPaymentAccount',
+            'autoPrices', 'costFactor', 'wholesaleFactor',
+        ],
     ];
 
     /** Records that are changed after they are made (sale_items and stock_movements never are). */
@@ -95,7 +101,9 @@ final class ChemistFields
     public static function known(PDO $pdo, int $shopId, string $table, int $after = 0): array
     {
         $fields = self::FIELDS[$table] ?? null;
-        if ($fields === null || !self::everUsed($pdo, $shopId)) {
+        // The business settings (one record) are always answered: since app 2.1.5 they carry the receipt details too,
+        // which a shop has without ever turning Chemist features on.
+        if ($fields === null || ($table !== 'business_settings' && !self::everUsed($pdo, $shopId))) {
             return ['records' => [], 'next' => null];
         }
         $extracts = implode(', ', array_map(static fn (string $f, int $i): string => "JSON_EXTRACT(payload, '$.$f') AS f$i", $fields, array_keys($fields)));

@@ -90,6 +90,14 @@ final class LiteCatalog
                 'receiptFooter' => isset($b['receiptFooter']) ? (string) $b['receiptFooter'] : null,
                 'currency' => (string) ($b['currency'] ?? 'KES'),
                 'paperWidthMm' => (int) ($b['paperWidthMm'] ?? 58),
+                // app 2.1.5's receipt details, so the lite till prints the same receipt (null = not set; '' is a
+                // detail that was taken away, so also none)
+                'poBox' => self::detail($b, 'poBox'),
+                'email' => self::detail($b, 'email'),
+                'receiptPaymentType' => in_array($b['receiptPaymentType'] ?? null, ['paybill', 'buy_goods', 'pochi'], true)
+                    ? $b['receiptPaymentType'] : null,
+                'receiptPaymentNumber' => self::detail($b, 'receiptPaymentNumber'),
+                'receiptPaymentAccount' => self::detail($b, 'receiptPaymentAccount'),
             ];
             $chemistOn = ($b['chemistFeatures'] ?? null) === true;
         }
@@ -147,5 +155,16 @@ final class LiteCatalog
             'users' => $users,
             'roles' => $roles,
         ];
+    }
+
+    /** A receipt detail of the business settings as text, or null when it is not set (absent, null, '' or not text). */
+    private static function detail(array $settings, string $key): ?string
+    {
+        $value = $settings[$key] ?? null;
+        if (!is_string($value)) {
+            return null;
+        }
+        $value = trim($value);
+        return $value === '' ? null : $value;
     }
 }

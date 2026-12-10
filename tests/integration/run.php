@@ -983,8 +983,16 @@ $liteListed = static function () use ($baseUrl, $liteAuth): array {
 check(isset($liteListed()[$gadget['id']]), 'With Chemist features off, a product marked prescription-only was hidden from the lite till.');
 $chemistSettings = ['id' => '00000000-0000-4000-8000-00000000c4e1', 'createdAt' => $chemistStamp(), 'updatedAt' => $chemistStamp(3), 'deletedAt' => null,
     'syncState' => 'local_only', 'businessName' => 'Lite Shop', 'address' => null, 'phone' => null, 'receiptFooter' => null, 'currency' => 'KES',
-    'paperWidthMm' => 58, 'chemistFeatures' => true, 'expiryWarningDays' => 90];
+    'paperWidthMm' => 58, 'chemistFeatures' => true, 'expiryWarningDays' => 90,
+    // app 2.1.5's receipt details: the lite till is given them for its receipt ('' = taken away = none)
+    'poBox' => ' 40200 Kisii ', 'email' => 'shop@example.com', 'receiptPaymentType' => 'buy_goods', 'receiptPaymentNumber' => '9230903',
+    'receiptPaymentAccount' => ''];
 check($nativePush('business_settings', $chemistSettings)['status'] === 200, 'Could not turn Chemist features on.');
+$liteBusiness = request($baseUrl, 'lite_catalog', 'GET', null, $liteAuth)['body']['business'] ?? [];
+check(($liteBusiness['poBox'] ?? null) === '40200 Kisii' && ($liteBusiness['email'] ?? null) === 'shop@example.com'
+    && ($liteBusiness['receiptPaymentType'] ?? null) === 'buy_goods' && ($liteBusiness['receiptPaymentNumber'] ?? null) === '9230903'
+    && array_key_exists('receiptPaymentAccount', $liteBusiness) && $liteBusiness['receiptPaymentAccount'] === null,
+    'The lite till was not given the receipt details: ' . json_encode($liteBusiness));
 $listedOn = $liteListed();
 check(!isset($listedOn[$gadget['id']]) && isset($listedOn[$widget['id']]),
     'With Chemist features on, the lite till was offered a prescription-only medicine (or lost another product).');

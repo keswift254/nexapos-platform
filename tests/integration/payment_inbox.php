@@ -471,6 +471,25 @@ check($remove($tillAuth, $phoneId, $people['admin']['id'], $people['admin']['pas
 // what it passed on before stays, and still says which phone it came from
 $kept = $inbox('payment_inbox_check', 'GET', null, $tillAuth, ['code' => 'STILLWRKS1'])['body']['payment'];
 check($kept !== null && $kept['phone_label'] === "Mama's iPhone", "A removed phone's earlier payments were lost: " . json_encode($kept));
-check($addPhone($tillAuth, $people['admin']['id'], $people['admin']['password'], 'New phone')['status'] === 201, 'A phone could not be set up in the place of the removed one.');
+$newPhone = $addPhone($tillAuth, $people['admin']['id'], $people['admin']['password'], 'New phone');
+check($newPhone['status'] === 201, 'A phone could not be set up in the place of the removed one.');
+
+// ---- the nexapos.cc shop (licence server, admin secret only) reads this inbox and uses a code on ONE website order ----
+$storeAuth = ['X-Admin-Secret: ' . $adminSecret];
+check($inbox('store_inbox_shops', 'GET', null, $ownerAuth)['status'] === 401, 'A device read the shop inbox list meant for the licence server.');
+$shopsWithPhones = $inbox('store_inbox_shops', 'GET', null, $storeAuth);
+check($shopsWithPhones['status'] === 200 && in_array($inboxShopId, array_column($shopsWithPhones['body']['shops'], 'id'), true), 'The shop with a till phone is not listed: ' . $shopsWithPhones['raw']);
+check($pass($newPhone['body']['key'], 'WEBSHOP01A Confirmed.You have received Ksh13,500.00 from WANJIRU KAMAU 0712345678 on 19/12/26 at 5:30 PM')['body']['recorded'] === true, 'The website payment was not recorded.');
+$open = $inbox('store_inbox_payments', 'GET', null, $storeAuth, ['shop_id' => $inboxShopId, 'since' => gmdate('Y-m-d H:i:s', time() - 3600)]);
+check($open['status'] === 200 && in_array('WEBSHOP01A', array_column($open['body']['payments'], 'code'), true), 'The new payment is not offered to the website shop: ' . $open['raw']);
+check($inbox('store_inbox_payments', 'GET', null, $storeAuth, ['shop_id' => $otherShopId])['body']['payments'] === [], "Another shop's inbox gave this shop's payments.");
+check($inbox('store_inbox_claim', 'POST', ['shop_id' => $inboxShopId, 'code' => 'NEVERSEEN1', 'order_number' => 'NX261219-ABCD', 'amount_cents' => 1350000], $storeAuth)['status'] === 404, 'A code with no message was used on a website order.');
+$webClaim = $inbox('store_inbox_claim', 'POST', ['shop_id' => $inboxShopId, 'code' => 'WEBSHOP01A', 'order_number' => 'NX261219-ABCD', 'amount_cents' => 1350000], $storeAuth);
+check($webClaim['status'] === 200 && $webClaim['body']['payment']['used']['sale_number'] === 'Website order NX261219-ABCD', 'The website order could not use the payment: ' . $webClaim['raw']);
+check($inbox('store_inbox_claim', 'POST', ['shop_id' => $inboxShopId, 'code' => 'WEBSHOP01A', 'order_number' => 'NX261219-ABCD', 'amount_cents' => 1350000], $storeAuth)['status'] === 200, 'Asking again for the same order was refused.');
+check($inbox('store_inbox_claim', 'POST', ['shop_id' => $inboxShopId, 'code' => 'WEBSHOP01A', 'order_number' => 'NX261219-WXYZ', 'amount_cents' => 1350000], $storeAuth)['status'] === 409, 'One payment was used on two website orders.');
+$tillTry = $inbox('payment_inbox_claim', 'POST', ['code' => 'WEBSHOP01A', 'sale_id' => '11111111-2222-4333-8444-555555555555', 'sale_number' => 'S-1', 'amount_cents' => 1350000], $tillAuth);
+check($tillTry['status'] === 409 && $tillTry['body']['reason'] === 'used', "A till used a payment a website order had used: " . $tillTry['raw']);
+check(!in_array('WEBSHOP01A', array_column($inbox('store_inbox_payments', 'GET', null, $storeAuth, ['shop_id' => $inboxShopId])['body']['payments'], 'code'), true), 'A used payment is still offered.');
 
 echo "Payment inbox tests passed: phones set up by an administrator only, received payments kept and everything else dropped, a code used on one sale only.\n";

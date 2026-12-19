@@ -799,6 +799,50 @@ if ($action === 'payment_inbox_release' && $method === 'POST') {
     jsonResponse(['success' => true, 'released' => PaymentInbox::release($pdo, (int) $client['shop_id'], $code, (string) ($body['sale_id'] ?? ''))]);
 }
 
+// The nexapos.cc shop (2026-12-19). Its orders live on the licence server: when a customer pays the owner's till or
+// paybill, the owner's till phone passes Safaricom's message on to the owner's own shop's inbox here, and the licence
+// server - with the admin secret, never a browser - reads it and uses a code on ONE website order, exactly as a till
+// uses a code on one sale (so no till can use that payment again, and no order can use a till's).
+if (str_starts_with($action, 'store_inbox_')) {
+    requireAdmin($platformConfig);
+    $body = $method === 'POST' ? requestBody() : [];
+    $storeShopId = (int) ($method === 'POST' ? ($body['shop_id'] ?? 0) : ($_GET['shop_id'] ?? 0));
+    if ($action === 'store_inbox_shops' && $method === 'GET') {
+        jsonResponse(['success' => true, 'shops' => PaymentInbox::shopsWithPhones($pdo)]);
+    }
+    if ($storeShopId <= 0) {
+        jsonResponse(['success' => false, 'reason' => 'bad_request', 'message' => 'shop_id is required.'], 422);
+    }
+    if ($action === 'store_inbox_payments' && $method === 'GET') {
+        $since = (string) ($_GET['since'] ?? '');
+        $oldest = gmdate('Y-m-d H:i:s', time() - 30 * 86400);
+        if (preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $since) !== 1 || $since < $oldest) {
+            $since = $oldest;
+        }
+        jsonResponse(['success' => true, 'server_time' => gmdate('Y-m-d H:i:s'), 'payments' => PaymentInbox::unclaimedSince($pdo, $storeShopId, $since)]);
+    }
+    if ($action === 'store_inbox_find' && $method === 'GET') {
+        $code = paymentInboxCode($_GET['code'] ?? '');
+        jsonResponse(['success' => true, 'code' => $code, 'payment' => PaymentInbox::find($pdo, $storeShopId, $code)]);
+    }
+    if ($action === 'store_inbox_claim' && $method === 'POST') {
+        $code = paymentInboxCode($body['code'] ?? '');
+        $orderNumber = (string) ($body['order_number'] ?? '');
+        $amount = $body['amount_cents'] ?? null;
+        if (preg_match('/^NX\d{6}-[A-Z0-9]{4}$/', $orderNumber) !== 1 || !is_int($amount) || $amount <= 0) {
+            jsonResponse(['success' => false, 'reason' => 'bad_request', 'message' => 'order_number and amount_cents (a whole number above 0) are required.'], 422);
+        }
+        try {
+            // the message must be there (never a code on the customer's word); the licence server judges the amount
+            $claimed = PaymentInbox::claim($pdo, $storeShopId, null, $code, PaymentInbox::websiteOrderSaleId($orderNumber), 'Website order ' . $orderNumber, $amount, true, true);
+        } catch (PaymentInboxRefusal $refusal) {
+            paymentInboxRefused($refusal);
+        }
+        jsonResponse(['success' => true, 'payment' => $claimed['payment']]);
+    }
+    jsonResponse(['success' => false, 'message' => 'Unknown action.'], 404);
+}
+
 // Customer support tickets. Every action is authenticated and shop-scoped:
  // devices in one shop may collaborate on the same ticket thread, but can
  // never enumerate or address another shop's ticket id.

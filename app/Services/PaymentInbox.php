@@ -276,6 +276,45 @@ final class PaymentInbox
         return array_map([self::class, 'view'], $stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
+    // ------------------------------------------------------------------------------------------------------------
+    // The nexapos.cc shop (2026-12-19): its orders live on the licence server, which reads the owner's own shop's inbox
+    // with the admin secret and uses a code on ONE website order, exactly as a till uses it on one sale.
+
+    /** The shops that have a phone passing messages on, for the shop admin's "which shop's till phone" choice. */
+    public static function shopsWithPhones(PDO $pdo): array
+    {
+        $rows = $pdo->query(
+            'SELECT s.id, s.business_name, COUNT(src.id) AS phones, MAX(src.last_used_at) AS last_used_at
+             FROM shops s JOIN payment_inbox_sources src ON src.shop_id = s.id AND src.revoked_at IS NULL
+             GROUP BY s.id, s.business_name ORDER BY s.id'
+        )->fetchAll(PDO::FETCH_ASSOC);
+        return array_map(static fn (array $r): array => [
+            'id' => (int) $r['id'], 'name' => (string) ($r['business_name'] ?? ''), 'phones' => (int) $r['phones'],
+            'last_used_at' => self::iso($r['last_used_at']),
+        ], $rows);
+    }
+
+    /** Payments of [$shopId] whose message arrived at or after [$since] (UTC) and that no sale or order has used. */
+    public static function unclaimedSince(PDO $pdo, int $shopId, string $since): array
+    {
+        $stmt = $pdo->prepare(
+            'SELECT p.*, s.label AS source_label FROM payment_inbox p
+             LEFT JOIN payment_inbox_sources s ON s.id = p.source_id
+             WHERE p.shop_id = ? AND p.received_at IS NOT NULL AND p.received_at >= ? AND p.claimed_sale_id IS NULL
+             ORDER BY p.received_at, p.id
+             LIMIT 500'
+        );
+        $stmt->execute([$shopId, $since]);
+        return array_map([self::class, 'view'], $stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    /** The sale id a website order's claim is recorded under: always the same for one order, so a retry is not "used". */
+    public static function websiteOrderSaleId(string $orderNumber): string
+    {
+        $h = md5('nexapos-website-order:' . $orderNumber);
+        return substr($h, 0, 8) . '-' . substr($h, 8, 4) . '-4' . substr($h, 13, 3) . '-' . dechex(8 | (hexdec($h[16]) & 3)) . substr($h, 17, 3) . '-' . substr($h, 20, 12);
+    }
+
     /** One code of the shop, or null when the shop has never seen it. @return array<string,mixed>|null */
     public static function find(PDO $pdo, int $shopId, string $code): ?array
     {
@@ -298,7 +337,7 @@ final class PaymentInbox
      *
      * @return array{confirmed:bool,payment:array<string,mixed>}
      */
-    public static function claim(PDO $pdo, int $shopId, int $clientId, string $code, string $saleId, string $saleNumber, int $amountCents, bool $requireMessage, bool $acceptAmount): array
+    public static function claim(PDO $pdo, int $shopId, ?int $clientId, string $code, string $saleId, string $saleNumber, int $amountCents, bool $requireMessage, bool $acceptAmount): array
     {
         for ($attempt = 1; ; $attempt++) {
             $pdo->beginTransaction();

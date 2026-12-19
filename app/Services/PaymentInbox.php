@@ -105,7 +105,7 @@ final class PaymentInbox
      *
      * @return array{key:string,source:array<string,mixed>}
      */
-    public static function addSource(PDO $pdo, int $shopId, int $clientId, string $label, string $byUser): array
+    public static function addSource(PDO $pdo, int $shopId, ?int $clientId, string $label, string $byUser): array
     {
         $label = mb_substr(trim((string) preg_replace('/[\x00-\x1F\x7F\s]+/u', ' ', $label)), 0, 60);
         if ($label === '') {

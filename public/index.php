@@ -813,6 +813,34 @@ if (str_starts_with($action, 'store_inbox_')) {
     if ($storeShopId <= 0) {
         jsonResponse(['success' => false, 'reason' => 'bad_request', 'message' => 'shop_id is required.'], 422);
     }
+    // The owner's till phones, set up from the shop admin page (the same keys a shop's administrator makes in the app).
+    // A key is answered ONCE, when the phone is added; whoever holds it can pass messages on to that shop's inbox.
+    if (in_array($action, ['store_inbox_phones', 'store_inbox_add_phone', 'store_inbox_remove_phone'], true)) {
+        $shopName = $pdo->prepare('SELECT business_name FROM shops WHERE id = ?');
+        $shopName->execute([$storeShopId]);
+        $name = $shopName->fetchColumn();
+        if ($name === false) {
+            jsonResponse(['success' => false, 'reason' => 'not_found', 'message' => 'There is no shop number ' . $storeShopId . '.'], 404);
+        }
+        $shop = ['id' => $storeShopId, 'name' => (string) ($name ?? '')];
+        if ($action === 'store_inbox_phones' && $method === 'GET') {
+            jsonResponse(['success' => true, 'shop' => $shop, 'phones' => PaymentInbox::sources($pdo, $storeShopId), 'max_phones' => PaymentInbox::MAX_SOURCES]);
+        }
+        if ($action === 'store_inbox_add_phone' && $method === 'POST') {
+            try {
+                $added = PaymentInbox::addSource($pdo, $storeShopId, null, (string) ($body['label'] ?? ''), 'NexaPOS shop admin');
+            } catch (PaymentInboxRefusal $refusal) {
+                paymentInboxRefused($refusal);
+            }
+            jsonResponse(['success' => true, 'shop' => $shop, 'key' => $added['key'], 'phone' => $added['source']], 201);
+        }
+        if ($action === 'store_inbox_remove_phone' && $method === 'POST') {
+            if (!PaymentInbox::removeSource($pdo, $storeShopId, (int) ($body['phone_id'] ?? 0))) {
+                jsonResponse(['success' => false, 'reason' => 'not_found', 'message' => 'The shop has no such phone.'], 404);
+            }
+            jsonResponse(['success' => true, 'shop' => $shop, 'phones' => PaymentInbox::sources($pdo, $storeShopId)]);
+        }
+    }
     if ($action === 'store_inbox_payments' && $method === 'GET') {
         $since = (string) ($_GET['since'] ?? '');
         $oldest = gmdate('Y-m-d H:i:s', time() - 30 * 86400);

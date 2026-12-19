@@ -65,6 +65,8 @@ same($shown($next([movement('p', 10, null, '2027-01-31'), movement('p', 20, null
 // the same batch received twice is one batch
 same($shown($next([movement('p', 5, 'A', '2027-01-31'), movement('p', 5, 'A', '2027-01-31'), movement('p', 10, 'B', '2027-06-30')], 15)),
     '2027-01-31 A +1', 'two deliveries of batch A count as one batch of 10');
+same(LiteCatalog::shelfBatches([movement('p', 5, 'A', '2027-01-31'), movement('p', 7, 'A', '2027-01-31')], ['p' => 12])['p'][0]['received'] ?? null, 12,
+    'two deliveries of one batch: what it received is added up');
 // same expiry: filled from the larger batch number, the smaller one sells next
 same($shown($next([movement('p', 10, 'X2', '2027-01-31'), movement('p', 10, 'X1', '2027-01-31')], 15)), '2027-01-31 X1 +1', 'same expiry: X1 first');
 same($shown($next([movement('p', 10, 'X2', '2027-01-31'), movement('p', 10, 'X1', '2027-01-31')], 10)), '2027-01-31 X2 +0', 'same expiry, 10 left: that is X2');
@@ -162,6 +164,8 @@ try {
     $wrong = movement('pan', 6, 'TYPO', '2027-12-31');
     $put(1, 'stock_movements', $wrong);
     $put(1, 'stock_movements', array_merge($wrong, ['batchNumber' => 'P3', 'updatedAt' => '2027-01-16T00:00:00.000000Z']), 'dev-b');
+    // ... and an OLDER copy of it arriving last (a till that was offline) does not undo the correction
+    $put(1, 'stock_movements', array_merge($wrong, ['batchNumber' => 'STALE', 'updatedAt' => '2027-01-15T23:00:00.000000Z']), 'dev-c');
     // a delivery entered by mistake and deleted
     $mistake = movement('ibu', 50, 'X', '2030-01-31');
     $put(1, 'stock_movements', $mistake);

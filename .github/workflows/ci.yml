@@ -80,6 +80,8 @@ jobs:
         run: php tests/verify_mpesa_sms.php
       - name: Verify Chemist features on the shop server (older tills never wipe them, lite till rules)
         run: php tests/verify_chemist_fields.php
+      - name: Lite expiry (the batch that sells next)
+        run: php tests/verify_lite_expiry.php
       - name: Verify initial sync snapshots
         run: php tests/integration/sync_snapshot.php
       - name: Support chat and ticket emails

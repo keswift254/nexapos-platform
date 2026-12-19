@@ -21,7 +21,11 @@ use PDO;
  *  - a product's stock is the sum of its stock movements (SyncService._recomputeStockQty); the
  *    stockQty inside a product record is not synced and is never used;
  *  - with Settings > Chemist features on, a prescription-only medicine is left out: the lite till cannot record the
- *    prescription the main till asks for (and the sync guard refuses a lite sale of one).
+ *    prescription the main till asks for (and the sync guard refuses a lite sale of one);
+ *  - with Chemist features on, each medicine carries its next-to-sell batch ("expiry": its expiry date, batch number
+ *    and how many other batches are left) and the batches on the shelf it was worked out from ("batches", each with
+ *    what it received), by the app's own rule - see shelfBatches(). The lite till works the expiry out again from
+ *    "batches" as its own sales take stock out between two catalogs, so selling out a batch moves it on at once.
  *
  * Read-only. Everything is bounded by one cursor (the newest sync id at the start), returned so a later
  * refresh can ask what changed since.
@@ -102,6 +106,8 @@ final class LiteCatalog
             $chemistOn = ($b['chemistFeatures'] ?? null) === true;
         }
 
+        $shelf = $chemistOn ? self::shelfBatches(self::datedMovements($pdo, $shopId, $cursor), $stock) : [];
+
         $products = [];
         foreach ($byTable['products'] as $p) {
             if ($chemistOn && ($p['prescriptionOnly'] ?? null) === true) {
@@ -119,6 +125,13 @@ final class LiteCatalog
                 'reorderLevel' => (int) ($p['reorderLevel'] ?? 0),
                 'status' => (string) ($p['status'] ?? 'active'),
                 'stockQty' => $stock[(string) $p['id']] ?? 0,
+                // Chemist features: the batch that sells next (null when off, or nothing dated is on the shelf) and the
+                // batches on the shelf, earliest expiry first (empty then)
+                'expiry' => ($p['status'] ?? 'active') === 'active' ? self::nextToSell($shelf[(string) $p['id']] ?? []) : null,
+                'batches' => ($p['status'] ?? 'active') === 'active' ? array_map(
+                    static fn (array $b): array => ['batchNumber' => $b['batchNumber'], 'expiryDate' => $b['expiryDate'], 'received' => $b['received']],
+                    $shelf[(string) $p['id']] ?? []
+                ) : [],
             ];
         }
         usort($products, static fn (array $a, array $b): int => strcasecmp($a['name'], $b['name']));
@@ -155,6 +168,143 @@ final class LiteCatalog
             'users' => $users,
             'roles' => $roles,
         ];
+    }
+
+    /**
+     * The newest version of every stock movement that carries an expiry date and is not deleted (the same newest-wins
+     * rule as the records above). Only these can say anything about batches.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private static function datedMovements(PDO $pdo, int $shopId, int $cursor): array
+    {
+        $rows = $pdo->prepare(
+            "SELECT row_id, device_id, updated_at, payload FROM sync_changes
+             WHERE shop_id = ? AND id <= ? AND table_name = 'stock_movements'
+               AND JSON_TYPE(JSON_EXTRACT(payload, '$.expiryDate')) = 'STRING'
+             ORDER BY id"
+        );
+        $rows->execute([$shopId, $cursor]);
+        $newest = [];
+        while ($row = $rows->fetch(PDO::FETCH_ASSOC)) {
+            $current = $newest[$row['row_id']] ?? null;
+            if ($current === null
+                || strcmp($row['updated_at'], $current['updated_at']) > 0
+                || ($row['updated_at'] === $current['updated_at'] && strcmp($row['device_id'], $current['device_id']) > 0)) {
+                $newest[$row['row_id']] = $row;
+            }
+        }
+        $movements = [];
+        foreach ($newest as $row) {
+            $payload = json_decode((string) $row['payload'], true);
+            if (is_array($payload) && ($payload['deletedAt'] ?? null) === null) {
+                $movements[] = $payload;
+            }
+        }
+        return $movements;
+    }
+
+    /**
+     * Each product's batches still on the shelf, by the app's own rule (app 2.1.14, lib/domain/services/expiry_service.dart
+     * ExpiryService.batches + remainingPerBatch):
+     *
+     *  - a batch is the stock RECEIVED (quantity > 0) with one batch number and expiry date, added up - counting only
+     *    what came in at or after the product's latest re-dating (a movement taking stock out that carries an expiry
+     *    date);
+     *  - cashiers never say which batch they sell: the earliest expiry is taken to go out first, so what is still on the
+     *    shelf is the LATEST-expiring stock - the batches are filled from the latest expiry back (on the same expiry, the
+     *    larger batch number first), each up to what it received, until the stock on the shelf is used up.
+     *
+     * Returned earliest expiry first (on the same expiry, the smaller batch number first), each with what it received
+     * and what is left of it. Products with nothing dated on the shelf are left out.
+     *
+     * @param list<array<string,mixed>> $movements stock movement records (not deleted) that carry an expiry date
+     * @param array<string,int> $stock product id => stock on the shelf
+     * @return array<string, list<array{batchNumber: ?string, expiryDate: string, received: int, remaining: int}>>
+     */
+    public static function shelfBatches(array $movements, array $stock): array
+    {
+        $dated = static fn (array $m): bool => is_string($m['expiryDate'] ?? null) && $m['expiryDate'] !== ''
+            && is_string($m['productId'] ?? null) && ($m['deletedAt'] ?? null) === null;
+        $redated = [];
+        foreach ($movements as $m) {
+            if ($dated($m) && (int) ($m['quantity'] ?? 0) < 0) {
+                $created = (string) ($m['createdAt'] ?? '');
+                $productId = $m['productId'];
+                if (!isset($redated[$productId]) || strcmp($created, $redated[$productId]) > 0) {
+                    $redated[$productId] = $created;
+                }
+            }
+        }
+        $received = [];
+        foreach ($movements as $m) {
+            if (!$dated($m) || (int) ($m['quantity'] ?? 0) <= 0
+                || strcmp((string) ($m['createdAt'] ?? ''), $redated[$m['productId']] ?? '') < 0) {
+                continue;
+            }
+            $batchNumber = is_string($m['batchNumber'] ?? null) ? $m['batchNumber'] : null;
+            $key = json_encode([$batchNumber, $m['expiryDate']]);
+            $received[$m['productId']][$key] ??= ['batchNumber' => $batchNumber, 'expiryDate' => $m['expiryDate'], 'received' => 0];
+            $received[$m['productId']][$key]['received'] += (int) $m['quantity'];
+        }
+
+        $result = [];
+        foreach ($received as $productId => $batches) {
+            $batches = array_values($batches);
+            // fill from the latest expiry back
+            usort($batches, static function (array $a, array $b): int {
+                $byExpiry = strcmp($b['expiryDate'], $a['expiryDate']);
+                return $byExpiry !== 0 ? $byExpiry : strcmp($b['batchNumber'] ?? '', $a['batchNumber'] ?? '');
+            });
+            $left = max(0, (int) ($stock[$productId] ?? 0));
+            $onShelf = [];
+            foreach ($batches as $batch) {
+                if ($left === 0) {
+                    break;
+                }
+                $take = min($batch['received'], $left);
+                if ($take > 0) {
+                    $onShelf[] = $batch + ['remaining' => $take];
+                }
+                $left -= $take;
+            }
+            if ($onShelf === []) {
+                continue;
+            }
+            usort($onShelf, static function (array $a, array $b): int {
+                $byExpiry = strcmp($a['expiryDate'], $b['expiryDate']);
+                return $byExpiry !== 0 ? $byExpiry : strcmp($a['batchNumber'] ?? '', $b['batchNumber'] ?? '');
+            });
+            $result[(string) $productId] = $onShelf;
+        }
+        return $result;
+    }
+
+    /**
+     * The batch that sells next (app: nextToSellByProduct): the first of the batches on the shelf (they come earliest
+     * expiry first), with how many others are left; null when nothing dated is on the shelf.
+     *
+     * @param list<array{batchNumber: ?string, expiryDate: string}> $onShelf
+     * @return array{expiryDate: string, batchNumber: ?string, otherBatches: int}|null
+     */
+    public static function nextToSell(array $onShelf): ?array
+    {
+        if ($onShelf === []) {
+            return null;
+        }
+        return ['expiryDate' => $onShelf[0]['expiryDate'], 'batchNumber' => $onShelf[0]['batchNumber'], 'otherBatches' => count($onShelf) - 1];
+    }
+
+    /**
+     * Each product's next-to-sell batch (products with nothing dated on the shelf are left out).
+     *
+     * @param list<array<string,mixed>> $movements
+     * @param array<string,int> $stock
+     * @return array<string, array{expiryDate: string, batchNumber: ?string, otherBatches: int}>
+     */
+    public static function shelfExpiries(array $movements, array $stock): array
+    {
+        return array_map(static fn (array $onShelf): ?array => self::nextToSell($onShelf), self::shelfBatches($movements, $stock));
     }
 
     /** A receipt detail of the business settings as text, or null when it is not set (absent, null, '' or not text). */

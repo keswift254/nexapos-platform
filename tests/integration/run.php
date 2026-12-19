@@ -996,6 +996,17 @@ check(($liteBusiness['poBox'] ?? null) === '40200 Kisii' && ($liteBusiness['emai
 $listedOn = $liteListed();
 check(!isset($listedOn[$gadget['id']]) && isset($listedOn[$widget['id']]),
     'With Chemist features on, the lite till was offered a prescription-only medicine (or lost another product).');
+// Expiry dates for the lite till: with Chemist features on, a medicine carries the batch that sells next (the rule itself:
+// tests/verify_lite_expiry.php). The Widget has no dated stock yet, then a dated delivery arrives.
+check(array_key_exists('expiry', $listedOn[$widget['id']]) && $listedOn[$widget['id']]['expiry'] === null, 'A product with no dated stock was given an expiry.');
+$datedDelivery = ['id' => '00000000-0000-4000-8000-0000000000e1', 'createdAt' => $chemistStamp(4), 'updatedAt' => $chemistStamp(4), 'deletedAt' => null,
+    'syncState' => 'local_only', 'productId' => $widget['id'], 'userId' => null, 'movementType' => 'purchase', 'quantity' => 5, 'note' => null,
+    'batchNumber' => 'W1', 'expiryDate' => '2027-05-31'];
+check($nativePush('stock_movements', $datedDelivery)['status'] === 200, 'Could not record the dated delivery.');
+check(($liteListed()[$widget['id']]['expiry'] ?? null) === ['expiryDate' => '2027-05-31', 'batchNumber' => 'W1', 'otherBatches' => 0],
+    'The lite till was not given the batch that sells next: ' . json_encode($liteListed()[$widget['id']] ?? null));
+check(($liteListed()[$widget['id']]['batches'] ?? null) === [['batchNumber' => 'W1', 'expiryDate' => '2027-05-31', 'received' => 5]],
+    'The lite till was not given the batches on the shelf: ' . json_encode($liteListed()[$widget['id']] ?? null));
 // ... and a lite sale of one is refused, all of it (the cash sale of a Widget and a Gadget, as new records).
 $freshSale = static function (array $changes): array {
     $json = json_encode($changes);

@@ -439,14 +439,14 @@ CREATE TABLE IF NOT EXISTS shop_payment_options (
     daraja_key_hint VARCHAR(8) NULL,
     daraja_checked_at DATETIME NULL,
     updated_at DATETIME NOT NULL,
-    updated_by_client_id INT NULL,
-    FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE CASCADE,
-    FOREIGN KEY (updated_by_client_id) REFERENCES clients(id) ON DELETE SET NULL
+    updated_by_client_id INT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- One M-Pesa prompt sent on a shop's own Daraja keys, by the sale's reference (its number). state: sending (asked
 -- Safaricom, no answer yet), waiting (on the customer's phone), paid, failed. Safaricom's callback finds the row by the
 -- token in its address; a payment counts as paid only when Safaricom's own STK query says so.
+-- No foreign keys on these two tables (on purpose): the live database's older tables were made by hand and by earlier
+-- migrations, and a type mismatch there would make this migration - and with it every request - fail.
 CREATE TABLE IF NOT EXISTS daraja_payments (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
     shop_id INT NOT NULL,
@@ -465,7 +465,5 @@ CREATE TABLE IF NOT EXISTS daraja_payments (
     last_query_at DATETIME NULL,
     UNIQUE INDEX uq_daraja_payments_reference (shop_id, reference),
     INDEX idx_daraja_payments_client (client_id, created_at),
-    INDEX idx_daraja_payments_token (callback_token_hash),
-    FOREIGN KEY (shop_id) REFERENCES shops(id) ON DELETE CASCADE,
-    FOREIGN KEY (client_id) REFERENCES clients(id) ON DELETE SET NULL
+    INDEX idx_daraja_payments_token (callback_token_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

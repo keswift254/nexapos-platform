@@ -103,6 +103,12 @@ final class DarajaClient
         return ['ok' => false, 'message' => substr((string) ($data['errorMessage'] ?? $data['ResponseDescription'] ?? 'M-Pesa did not accept the request.'), 0, 200)];
     }
 
+    /** Safaricom's "not over yet" answers to a query: ResultCode 4999, or a description saying it is still being processed. */
+    public static function stillProcessing(string $resultCode, string $resultDesc): bool
+    {
+        return $resultCode === '4999' || preg_match('/(still|being)\s+(under\s+)?process/i', $resultDesc) === 1;
+    }
+
     /**
      * Ask Safaricom how a prompt ended. state: paid | failed (cancelled, wrong PIN, no money, timed out...) | waiting
      * (still on the customer's phone) | unknown (no answer now - ask again later).
@@ -120,6 +126,12 @@ final class DarajaClient
         $result = $data['ResultCode'] ?? null;
         if ($status === 200 && $result !== null && (string) ($data['ResponseCode'] ?? '0') === '0') {
             $result = (string) $result;
+            // Safaricom's live system answers a prompt that is still on its way or on the customer's phone with
+            // ResultCode 4999 "The transaction is still under processing" (its test system uses errorCode 500.001.1001,
+            // below). That is not an answer from the customer: keep waiting.
+            if (self::stillProcessing($result, (string) ($data['ResultDesc'] ?? ''))) {
+                return ['state' => 'waiting', 'code' => '', 'message' => ''];
+            }
             return ['state' => $result === '0' ? 'paid' : 'failed', 'code' => $result, 'message' => substr((string) ($data['ResultDesc'] ?? ''), 0, 200)];
         }
         // "The transaction is being processed": the customer has not answered the prompt yet

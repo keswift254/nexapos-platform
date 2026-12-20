@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 // A stand-in for Safaricom's Daraja API, for tests/integration/daraja.php. Keys 'good-key'/'good-secret' (or
 // 'other-key'/'other-secret') get a token; the passkey must be 'good-passkey'. How a prompt ends goes by the phone's last
-// digits: ...0002 cancelled by the customer, ...0003 still waiting, anything else paid. Every prompt is written to
+// digits: ...0002 cancelled by the customer, ...0003 still waiting (the test system's answer), ...0004 still waiting the
+// way Safaricom's LIVE system says it (ResultCode 4999) for the first 3 queries and then paid, anything else paid. Every prompt is written to
 // FAKE_DARAJA_STATE so the test can read what Safaricom was asked.
 //
 // Run: FAKE_DARAJA_STATE=/tmp/daraja.json php -S 127.0.0.1:8093 tests/integration/fake_daraja_router.php
@@ -56,6 +57,15 @@ if ($path === '/mpesa/stkpushquery/v1/query') {
     $phone = (string) $prompt['PhoneNumber'];
     if (str_ends_with($phone, '0003')) {
         return $answer(500, ['errorCode' => '500.001.1001', 'errorMessage' => 'The transaction is being processed']);
+    }
+    if (str_ends_with($phone, '0004')) {
+        $state['asked'][$body['CheckoutRequestID']] = (int) ($state['asked'][$body['CheckoutRequestID']] ?? 0) + 1;
+        file_put_contents($stateFile, json_encode($state));
+        if ($state['asked'][$body['CheckoutRequestID']] <= 3) {
+            return $answer(200, ['ResponseCode' => '0', 'ResponseDescription' => 'The service request has been accepted successsfully',
+                'MerchantRequestID' => 'm-' . $body['CheckoutRequestID'], 'CheckoutRequestID' => $body['CheckoutRequestID'],
+                'ResultCode' => '4999', 'ResultDesc' => 'The transaction is still under processing']);
+        }
     }
     $cancelled = str_ends_with($phone, '0002');
     return $answer(200, ['ResponseCode' => '0', 'ResponseDescription' => 'The service request has been accepted successsfully',

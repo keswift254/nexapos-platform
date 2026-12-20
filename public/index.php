@@ -601,13 +601,13 @@ if ($method === 'OPTIONS') {
  * Safaricom's callback for an M-Pesa prompt sent on a shop's own Daraja keys (see DarajaPayments::callback): found by the
  * token in its address, and never trusted on its own - it only makes us ask Safaricom now. Always answered "accepted".
  */
-if ($action === 'daraja_callback' && $method === 'POST') {
+if (($action === 'sale_pay_notice' || $action === 'daraja_callback') && $method === 'POST') {
     $rawPayload = (string) file_get_contents('php://input');
     if ($rawPayload !== '' && strlen($rawPayload) <= 65_536) {
         $payload = json_decode($rawPayload, true);
         if (is_array($payload)) {
             try {
-                DarajaPayments::callback($pdo, (string) ($_GET['token'] ?? ''), $payload, darajaVault($platformConfig), darajaClientFor($platformConfig));
+                DarajaPayments::callback($pdo, (string) ($_GET['k'] ?? $_GET['token'] ?? ''), $payload, darajaVault($platformConfig), darajaClientFor($platformConfig));
             } catch (\Throwable $e) {
                 error_log('[nexapos_platform] Daraja callback failed: ' . $e->getMessage());
             }

@@ -93,14 +93,23 @@ final class DarajaClient
             'PartyB' => $this->party,
             'PhoneNumber' => $phone,
             'CallBackURL' => $callbackUrl,
-            'AccountReference' => $this->account !== '' ? $this->account : substr($reference, 0, 12),
-            'TransactionDesc' => substr('Sale ' . $reference, 0, 13),
+            // Letters and numbers only, as the online shop sends them (its prompts reach the phone): a sale number's
+            // dashes are dropped. A paybill keeps the account the shop entered.
+            'AccountReference' => $this->account !== '' ? $this->account : self::plainReference($reference),
+            'TransactionDesc' => 'Sale',
         ], $token);
         if ($status === 200 && (string) ($data['ResponseCode'] ?? '') === '0' && is_string($data['CheckoutRequestID'] ?? null) && $data['CheckoutRequestID'] !== '') {
             return ['ok' => true, 'checkout_id' => $data['CheckoutRequestID'], 'message' => (string) ($data['CustomerMessage'] ?? '')];
         }
         error_log('[nexapos_platform] Daraja prompt refused (HTTP ' . $status . ', ' . substr((string) ($data['errorCode'] ?? $data['ResponseCode'] ?? ''), 0, 40) . ')');
         return ['ok' => false, 'message' => substr((string) ($data['errorMessage'] ?? $data['ResponseDescription'] ?? 'M-Pesa did not accept the request.'), 0, 200)];
+    }
+
+    /** [$reference] as letters and digits only, at most 12 (Safaricom's AccountReference); "Sale" if nothing is left. */
+    public static function plainReference(string $reference): string
+    {
+        $plain = substr(preg_replace('/[^A-Za-z0-9]/', '', $reference) ?? '', 0, 12);
+        return $plain === '' ? 'Sale' : $plain;
     }
 
     /** Safaricom's "not over yet" answers to a query: ResultCode 4999, or a description saying it is still being processed. */

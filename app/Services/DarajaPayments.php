@@ -297,7 +297,9 @@ final class DarajaPayments
             $forget();
             return [502, ['status' => false, 'message' => 'M-Pesa could not be reached just now, or Safaricom refused the shop\'s Daraja keys. Try again in a moment.']];
         }
-        $callback = $callbackBase . (str_contains($callbackBase, '?') ? '&' : '?') . http_build_query(['action' => 'daraja_callback', 'token' => $token]);
+        // Worded like the online shop's prompts, which Safaricom delivers: no words it refuses in callback addresses
+        // (such as "mpesa"). The older daraja_callback/token address still works for prompts sent before.
+        $callback = $callbackBase . (str_contains($callbackBase, '?') ? '&' : '?') . http_build_query(['action' => 'sale_pay_notice', 'k' => $token]);
         $sent = $daraja->prompt(ltrim($phone, '+'), $shillings, $reference, $callback, $accessToken);
         if (!$sent['ok']) {
             $forget();

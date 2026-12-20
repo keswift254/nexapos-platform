@@ -123,7 +123,10 @@ check($paid['status'] === 200 && $paid['body']['status'] === true && $paid['body
 $asked = end($fake()['prompts']);
 check($asked['TransactionType'] === 'CustomerBuyGoodsOnline' && $asked['BusinessShortCode'] === '174379' && $asked['PartyB'] === '600000'
     && $asked['Amount'] === 50 && $asked['PhoneNumber'] === '254700000001' && $asked['PartyA'] === '254700000001'
-    && str_contains($asked['CallBackURL'], 'action=daraja_callback') && str_contains($asked['CallBackURL'], 'token='),
+    && str_contains($asked['CallBackURL'], 'action=sale_pay_notice') && str_contains($asked['CallBackURL'], '&k=')
+    && stripos($asked['CallBackURL'], 'mpesa') === false && stripos($asked['CallBackURL'], 'daraja') === false
+    && preg_match('/^[A-Za-z0-9]{1,12}$/', $asked['AccountReference']) === 1 && $asked['AccountReference'] === substr(str_replace('-', '', "D1-$run"), 0, 12)
+    && $asked['TransactionDesc'] === 'Sale',
     'Safaricom was not asked for the shop\'s till: ' . json_encode($asked));
 $paidVerify = $verify("D1-$run");
 check($paidVerify['status'] === 200 && $paidVerify['body']['status'] === true && $paidVerify['body']['data']['status'] === 'success'
@@ -146,11 +149,11 @@ check($prompt("D3-$run", '0700 000 003')['status'] === 409, 'A second prompt was
 $waitingCallback = $fake()['prompts'];
 $waitingCallback = $waitingCallback[array_key_last($waitingCallback)]['CallBackURL'];
 parse_str((string) parse_url($waitingCallback, PHP_URL_QUERY), $callbackQuery);
-$callback = static fn (string $token, string $checkoutId, string $code = '0', ?string $receipt = 'QAB12CD34') => call($baseUrl, 'daraja_callback', 'POST',
+$callback = static fn (string $token, string $checkoutId, string $code = '0', ?string $receipt = 'QAB12CD34', string $action = 'sale_pay_notice', string $param = 'k') => call($baseUrl, $action, 'POST',
     ['Body' => ['stkCallback' => ['MerchantRequestID' => 'm', 'CheckoutRequestID' => $checkoutId, 'ResultCode' => $code, 'ResultDesc' => 'x',
-        'CallbackMetadata' => ['Item' => [['Name' => 'Amount', 'Value' => 50], ['Name' => 'MpesaReceiptNumber', 'Value' => $receipt]]]]]], null, ['token' => $token]);
+        'CallbackMetadata' => ['Item' => [['Name' => 'Amount', 'Value' => 50], ['Name' => 'MpesaReceiptNumber', 'Value' => $receipt]]]]]], null, [$param => $token]);
 $waitingId = (string) $pdo->query("SELECT checkout_request_id FROM daraja_payments WHERE shop_id = $ownerShop AND reference = 'D3-$run'")->fetchColumn();
-$forged = $callback($callbackQuery['token'], $waitingId);
+$forged = $callback($callbackQuery['k'], $waitingId);
 check($forged['status'] === 200 && ($forged['body']['ResultCode'] ?? null) === 0, 'Safaricom\'s callback was not answered "accepted".');
 check($verify("D3-$run")['body']['data']['status'] === 'ongoing', 'A callback alone marked a prompt paid.');
 check($callback('not-a-token', $waitingId)['status'] === 200, 'A callback with a wrong token was not answered calmly.');
@@ -158,8 +161,9 @@ check($callback('not-a-token', $waitingId)['status'] === 200, 'A callback with a
 $paidRow = $pdo->query("SELECT checkout_request_id FROM daraja_payments WHERE shop_id = $ownerShop AND reference = 'D1-$run'")->fetchColumn();
 $paidUrl = $fake()['prompts'][$paidRow]['CallBackURL'];
 parse_str((string) parse_url($paidUrl, PHP_URL_QUERY), $paidQuery);
-$callback($paidQuery['token'], 'ws_CO_other', '0', 'WRONG1');
-$callback($paidQuery['token'], (string) $paidRow);
+$callback($paidQuery['k'], 'ws_CO_other', '0', 'WRONG1');
+// (through the older daraja_callback/token address, which prompts sent before still use)
+$callback($paidQuery['k'], (string) $paidRow, '0', 'QAB12CD34', 'daraja_callback', 'token');
 check($verify("D1-$run")['body']['data']['receipt'] === 'QAB12CD34', 'The receipt number of a paid prompt was not kept.');
 
 // Safaricom's LIVE system answers "ResultCode 4999, the transaction is still under processing" while a prompt is on its
@@ -169,11 +173,11 @@ check($prompt("D6-$run", '0700 000 004')['status'] === 200, 'A prompt could not 
 check($verify("D6-$run")['body']['data']['status'] === 'ongoing', '"Still under processing" (4999) was not "ongoing".');
 $liveRow = (string) $pdo->query("SELECT checkout_request_id FROM daraja_payments WHERE shop_id = $ownerShop AND reference = 'D6-$run'")->fetchColumn();
 parse_str((string) parse_url($fake()['prompts'][$liveRow]['CallBackURL'], PHP_URL_QUERY), $liveQuery);
-$callback($liveQuery['token'], $liveRow);
-$callback($liveQuery['token'], $liveRow);
+$callback($liveQuery['k'], $liveRow);
+$callback($liveQuery['k'], $liveRow);
 $stillWaiting = $pdo->query("SELECT state, result_code FROM daraja_payments WHERE shop_id = $ownerShop AND reference = 'D6-$run'")->fetch(PDO::FETCH_ASSOC);
 check($stillWaiting['state'] === 'waiting' && $stillWaiting['result_code'] === null, '"Still under processing" was kept as an answer: ' . json_encode($stillWaiting));
-$callback($liveQuery['token'], $liveRow);
+$callback($liveQuery['k'], $liveRow);
 check($verify("D6-$run")['body']['data']['status'] === 'success', 'A prompt paid after "still under processing" was not "success".');
 check(\Platform\Services\DarajaClient::stillProcessing('4999', '') && \Platform\Services\DarajaClient::stillProcessing('1', 'The transaction is being processed')
     && !\Platform\Services\DarajaClient::stillProcessing('1032', 'Request cancelled by user') && !\Platform\Services\DarajaClient::stillProcessing('1037', 'DS timeout user cannot be reached'),

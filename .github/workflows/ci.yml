@@ -37,6 +37,9 @@ jobs:
       FAKE_LICENSE_STATE: /tmp/nexapos-fake-licenses.json
       PLATFORM_PAYSTACK_SECRET_KEY: integration-paystack-secret
       PLATFORM_PAYSTACK_API_BASE: http://127.0.0.1:8091
+      # A stand-in for Safaricom's Daraja API (tests/integration/fake_daraja_router.php), for shops' own M-Pesa keys.
+      PLATFORM_DARAJA_API_BASE: http://127.0.0.1:8093
+      FAKE_DARAJA_STATE: /tmp/nexapos-fake-daraja.json
       TEST_PLATFORM_URL: http://127.0.0.1:8080/index.php
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +58,7 @@ jobs:
         run: |
           PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:8091 tests/integration/fake_paystack_router.php > /tmp/paystack.log 2>&1 &
           php -S 127.0.0.1:8092 tests/integration/fake_license_router.php > /tmp/license.log 2>&1 &
+          php -S 127.0.0.1:8093 tests/integration/fake_daraja_router.php > /tmp/daraja.log 2>&1 &
           PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:8080 -t public public/index.php > /tmp/platform.log 2>&1 &
           for attempt in {1..30}; do
             curl --silent --fail "$TEST_PLATFORM_URL?action=health" && exit 0
@@ -64,6 +68,8 @@ jobs:
           exit 1
       - name: Run integration tests
         run: php tests/integration/run.php
+      - name: Run Daraja tests
+        run: php tests/integration/daraja.php
       - name: Verify the Lite till sync guard (real app records accepted, bad ones refused)
         run: php tests/verify_sync_guard.php
       - name: Verify the lite till's shop reports (numbers by the apps' own rules, newest version wins)

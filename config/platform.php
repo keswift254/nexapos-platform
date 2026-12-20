@@ -72,6 +72,14 @@ $config = [
     'intasend_webhook_challenge' => getenv('PLATFORM_INTASEND_WEBHOOK_CHALLENGE') ?: '',
     'intasend_connect_timeout' => (int) (getenv('PLATFORM_INTASEND_CONNECT_TIMEOUT') ?: 25),
     'intasend_timeout' => (int) (getenv('PLATFORM_INTASEND_TIMEOUT') ?: 60),
+    // M-Pesa prompts on a shop's OWN Safaricom Daraja keys (app 2.1.16, Settings > Payment Settings). Safaricom calls
+    // back to this address (with a per-payment token); the answer is only ever trusted from our own STK query.
+    'public_url' => getenv('PLATFORM_PUBLIC_URL') ?: 'https://sync.nexapos.cc/index.php',
+    // Empty: Safaricom's own address for the shop's chosen environment (live or sandbox). Tests point it at a stand-in.
+    'daraja_api_base' => getenv('PLATFORM_DARAJA_API_BASE') ?: '',
+    // The key a shop's Daraja keys are encrypted with (base64 of 32 bytes). Empty: config/daraja_vault.key, which the
+    // server creates the first time a shop saves keys (see DarajaVault). Never commit either.
+    'daraja_vault_key' => getenv('PLATFORM_DARAJA_VAULT_KEY') ?: '',
 ];
 
 $localConfig = __DIR__ . '/platform.local.php';

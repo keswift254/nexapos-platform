@@ -35,6 +35,9 @@ use Platform\Services\MpesaSms;
 use Platform\Services\PaymentInbox;
 use Platform\Services\PaymentInboxRefusal;
 use Platform\Services\LicenseCheck;
+use Platform\Services\DarajaClient;
+use Platform\Services\DarajaPayments;
+use Platform\Services\DarajaVault;
 
 /**
  * The 10 SyncedColumns tables on the phone (see _syncedTableNames in
@@ -531,6 +534,24 @@ function ensureIntaSendWallet(PDO $pdo, array $client, IntaSendClient $intasend)
     return $walletId;
 }
 
+/** The key store for shops' Daraja keys; answers 503 when the server cannot read or make its key. */
+function darajaVault(array $platformConfig): DarajaVault
+{
+    try {
+        return DarajaVault::fromConfig($platformConfig);
+    } catch (\RuntimeException $e) {
+        error_log('[nexapos_platform] ' . $e->getMessage());
+        jsonResponse(['success' => false, 'status' => false, 'message' => 'The server cannot keep Daraja keys just now. Try again later.'], 503);
+    }
+}
+
+/** Makes the DarajaClient for a shop's settings (Safaricom's address, or the configured stand-in for tests). */
+function darajaClientFor(array $platformConfig): callable
+{
+    $base = (string) ($platformConfig['daraja_api_base'] ?? '');
+    return static fn (array $settings): DarajaClient => new DarajaClient($base === '' ? $settings : ['base_url' => $base] + $settings);
+}
+
 set_exception_handler(function (\Throwable $e): void {
     error_log('[nexapos_platform] ' . $e->getMessage());
     jsonResponse(['success' => false, 'status' => false, 'message' => 'Server error.'], 500);
@@ -574,6 +595,25 @@ if ($method === 'OPTIONS') {
     }
     http_response_code(204);
     exit;
+}
+
+/**
+ * Safaricom's callback for an M-Pesa prompt sent on a shop's own Daraja keys (see DarajaPayments::callback): found by the
+ * token in its address, and never trusted on its own - it only makes us ask Safaricom now. Always answered "accepted".
+ */
+if ($action === 'daraja_callback' && $method === 'POST') {
+    $rawPayload = (string) file_get_contents('php://input');
+    if ($rawPayload !== '' && strlen($rawPayload) <= 65_536) {
+        $payload = json_decode($rawPayload, true);
+        if (is_array($payload)) {
+            try {
+                DarajaPayments::callback($pdo, (string) ($_GET['token'] ?? ''), $payload, darajaVault($platformConfig), darajaClientFor($platformConfig));
+            } catch (\Throwable $e) {
+                error_log('[nexapos_platform] Daraja callback failed: ' . $e->getMessage());
+            }
+        }
+    }
+    jsonResponse(['ResultCode' => 0, 'ResultDesc' => 'Accepted']);
 }
 
 if ($action === 'paystack_webhook' && $method === 'POST') {
@@ -2428,6 +2468,37 @@ if ($action === 'pull_changes' && $method === 'GET') {
     jsonResponse(['success' => true, 'changes' => $changes, 'next_cursor' => $nextCursor, 'has_more' => count($rows) === 500]);
 }
 
+/**
+ * Settings > Payment Settings (app 2.1.16): how the shop takes M-Pesa prompts - Paystack, its own Daraja keys, or both
+ * with one chosen. Every device of the shop may read it (never the keys: only their last 4 characters).
+ */
+if ($action === 'payment_options' && $method === 'GET') {
+    $client = Auth::requireClient($pdo);
+    jsonResponse(['success' => true] + DarajaPayments::publicView(DarajaPayments::options($pdo, (int) $client['shop_id'])));
+}
+
+/**
+ * Changing them is for the shop's main device only, in the installed app (the same rule as the payout details): where the
+ * shop's money goes. New Daraja keys are tried with Safaricom before they are kept.
+ */
+if ($action === 'payment_options_save' && $method === 'POST') {
+    $client = Auth::requireClient($pdo);
+    if (!$client['is_owner']) {
+        jsonResponse(['success' => false, 'message' => 'Only the device that originally set up this shop can change the payment settings.'], 403);
+    }
+    if (in_array($client['channel'], ['browser', 'lite'], true)) {
+        jsonResponse(['success' => false, 'message' => 'Payment settings cannot be changed from a browser session. Use the installed app on a phone or PC instead.'], 403);
+    }
+    refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
+    try {
+        $saved = DarajaPayments::save($pdo, (int) $client['shop_id'], (int) $client['id'], requestBody(), darajaVault($platformConfig), darajaClientFor($platformConfig));
+    } catch (\InvalidArgumentException $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], 422);
+    }
+    jsonResponse(['success' => true] + DarajaPayments::publicView($saved));
+}
+
 if ($action === 'save_settlement_details' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
     refuseWithoutLicense($pdo, $client, 'payments');
@@ -2644,6 +2715,9 @@ if ($action === 'initialize_transaction' && $method === 'POST') {
     // and no longer means "settled" now that settlement is shop-scoped -
     // subaccount_code is the only real gate, and it's the same for every
     // device in this shop regardless of which one filled the form in.
+    if (!DarajaPayments::options($pdo, (int) $client['shop_id'])['paystack_enabled']) {
+        jsonResponse(['status' => false, 'message' => 'Paystack is turned off in Settings > Payment Settings.'], 422);
+    }
     if (empty($client['subaccount_code'])) {
         jsonResponse(['status' => false, 'message' => 'Complete payment settings before accepting Paystack payments.'], 422);
     }
@@ -2709,6 +2783,32 @@ if ($action === 'charge_mobile_money' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
     refuseWithoutLicense($pdo, $client, 'payments');
     refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
+    // Settings > Payment Settings (app 2.1.16): the prompt goes the way the shop chose - Paystack (as before), or its own
+    // Safaricom Daraja keys. Every app and the lite till ask the same way and check it with verify_transaction.
+    $paymentOptions = DarajaPayments::options($pdo, (int) $client['shop_id']);
+    $promptRoute = DarajaPayments::promptRoute($paymentOptions);
+    if ($promptRoute === null) {
+        jsonResponse(['status' => false, 'message' => 'M-Pesa prompts are turned off in Settings > Payment Settings.'], 422);
+    }
+    if ($promptRoute === 'daraja') {
+        $body = requestBody();
+        $amount = (int) ($body['amount'] ?? 0);
+        $reference = trim((string) ($body['reference'] ?? ''));
+        $currency = trim((string) ($body['currency'] ?? '')) ?: 'KES';
+        $phone = PaystackClient::mpesaPhone((string) ($body['phone'] ?? ''));
+        if ($amount < 1 || $amount > 100_000_000 || $reference === '' || strlen($reference) > 60) {
+            jsonResponse(['status' => false, 'message' => 'amount and reference are required.'], 422);
+        }
+        if ($currency !== 'KES') {
+            jsonResponse(['status' => false, 'message' => 'M-Pesa prompts are only for payments in KES.'], 422);
+        }
+        if ($phone === null) {
+            jsonResponse(['status' => false, 'message' => 'Enter the customer\'s Kenyan mobile number, like 0712 345 678.'], 422);
+        }
+        [$httpStatus, $answer] = DarajaPayments::send($pdo, $client, $paymentOptions, darajaVault($platformConfig), darajaClientFor($platformConfig),
+            $amount, $reference, $phone, (string) ($platformConfig['public_url'] ?? ''));
+        jsonResponse($answer, $httpStatus);
+    }
     if (empty($client['subaccount_code'])) {
         jsonResponse(['status' => false, 'message' => 'Complete payment settings before accepting Paystack payments.'], 422);
     }
@@ -2779,6 +2879,13 @@ if ($action === 'verify_transaction' && $method === 'GET') {
     $reference = trim((string) ($_GET['reference'] ?? ''));
     if ($reference === '') {
         jsonResponse(['status' => false, 'message' => 'reference is required.'], 422);
+    }
+    // A prompt sent on the shop's own Daraja keys: answered in Paystack's words, after asking Safaricom when it is not over.
+    $darajaPayment = DarajaPayments::find($pdo, (int) $client['shop_id'], $reference);
+    if ($darajaPayment !== null) {
+        $darajaPayment = DarajaPayments::refresh($pdo, $darajaPayment, DarajaPayments::options($pdo, (int) $client['shop_id']),
+            darajaVault($platformConfig), darajaClientFor($platformConfig));
+        jsonResponse(DarajaPayments::verifyAnswer($darajaPayment));
     }
 
     try {

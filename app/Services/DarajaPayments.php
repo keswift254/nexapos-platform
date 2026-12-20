@@ -22,6 +22,14 @@ final class DarajaPayments
     /** A prompt still "sending" (no answer from Safaricom recorded) after this long is over. */
     private const SENDING_GIVE_UP_SECONDS = 120;
 
+    /**
+     * A prompt Safaricom still calls "under processing" after this long never reached the phone (a prompt on a phone
+     * times out in about a minute): it is called failed, with NOT_DELIVERED, so the till can stop waiting. Safaricom's
+     * own later "paid" still wins (see refresh), so no payment is lost.
+     */
+    private const WAITING_GIVE_UP_SECONDS = 180;
+    public const NOT_DELIVERED = 'NODELIVERY';
+
     /** How often one prompt may be looked up with Safaricom's STK query. */
     private const QUERY_EVERY_SECONDS = 4;
 
@@ -324,7 +332,8 @@ final class DarajaPayments
      */
     public static function refresh(PDO $pdo, array $row, array $options, DarajaVault $vault, callable $clientFor, bool $now = false, ?string $receipt = null): array
     {
-        if (!in_array($row['state'], ['sending', 'waiting'], true)) {
+        $gaveUp = $row['state'] === 'failed' && $row['result_code'] === self::NOT_DELIVERED;
+        if (!in_array($row['state'], ['sending', 'waiting'], true) && !($gaveUp && $now)) {
             return $row;
         }
         $age = time() - (int) strtotime($row['created_at'] . ' UTC');
@@ -349,8 +358,16 @@ final class DarajaPayments
             return $row;
         }
         $answer = $daraja->query((string) $row['checkout_request_id'], $accessToken);
+        if ($gaveUp) {
+            // Only Safaricom's "paid" changes a prompt we stopped waiting for.
+            return $answer['state'] === 'paid' ? self::settle($pdo, $row, 'paid', $answer['code'], $answer['message'], $receipt) : $row;
+        }
         if ($answer['state'] === 'paid' || $answer['state'] === 'failed') {
             return self::settle($pdo, $row, $answer['state'], $answer['code'], $answer['message'], $answer['state'] === 'paid' ? $receipt : null);
+        }
+        if ($age >= self::WAITING_GIVE_UP_SECONDS) {
+            return self::settle($pdo, $row, 'failed', self::NOT_DELIVERED,
+                'Safaricom did not put the M-Pesa prompt on the phone. Check the number and try again; if it keeps happening, check the shop\'s Daraja details.', null);
         }
         return $row;
     }
@@ -359,8 +376,8 @@ final class DarajaPayments
     {
         $receipt = $receipt === null ? null : substr(preg_replace('/[^A-Z0-9]/', '', strtoupper($receipt)) ?? '', 0, 30);
         $pdo->prepare('UPDATE daraja_payments SET state = ?, result_code = ?, result_desc = ?, receipt = COALESCE(?, receipt), updated_at = UTC_TIMESTAMP()
-            WHERE id = ? AND state IN (\'sending\', \'waiting\')')
-            ->execute([$state, $code === '' ? null : $code, $message === '' ? null : substr($message, 0, 255), $receipt === '' ? null : $receipt, $row['id']]);
+            WHERE id = ? AND (state IN (\'sending\', \'waiting\') OR (state = \'failed\' AND result_code = ? AND ? = \'paid\'))')
+            ->execute([$state, $code === '' ? null : $code, $message === '' ? null : substr($message, 0, 255), $receipt === '' ? null : $receipt, $row['id'], self::NOT_DELIVERED, $state]);
         $read = $pdo->prepare('SELECT * FROM daraja_payments WHERE id = ?');
         $read->execute([$row['id']]);
         return $read->fetch(PDO::FETCH_ASSOC) ?: $row;

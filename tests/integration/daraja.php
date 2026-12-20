@@ -169,16 +169,31 @@ check($verify("D1-$run")['body']['data']['receipt'] === 'QAB12CD34', 'The receip
 // Safaricom's LIVE system answers "ResultCode 4999, the transaction is still under processing" while a prompt is on its
 // way or on the phone (seen on the first real till, 2026-12-20: every prompt was wrongly called failed within seconds).
 // That must stay "ongoing" until a real answer comes; here the 4th query says paid.
-check($prompt("D6-$run", '0700 000 004')['status'] === 200, 'A prompt could not be sent.');
-check($verify("D6-$run")['body']['data']['status'] === 'ongoing', '"Still under processing" (4999) was not "ongoing".');
-$liveRow = (string) $pdo->query("SELECT checkout_request_id FROM daraja_payments WHERE shop_id = $ownerShop AND reference = 'D6-$run'")->fetchColumn();
+check($prompt("L1-$run", '0700 000 004')['status'] === 200, 'A prompt could not be sent.');
+check($verify("L1-$run")['body']['data']['status'] === 'ongoing', '"Still under processing" (4999) was not "ongoing".');
+$liveRow = (string) $pdo->query("SELECT checkout_request_id FROM daraja_payments WHERE shop_id = $ownerShop AND reference = 'L1-$run'")->fetchColumn();
 parse_str((string) parse_url($fake()['prompts'][$liveRow]['CallBackURL'], PHP_URL_QUERY), $liveQuery);
 $callback($liveQuery['k'], $liveRow);
 $callback($liveQuery['k'], $liveRow);
-$stillWaiting = $pdo->query("SELECT state, result_code FROM daraja_payments WHERE shop_id = $ownerShop AND reference = 'D6-$run'")->fetch(PDO::FETCH_ASSOC);
+$stillWaiting = $pdo->query("SELECT state, result_code FROM daraja_payments WHERE shop_id = $ownerShop AND reference = 'L1-$run'")->fetch(PDO::FETCH_ASSOC);
 check($stillWaiting['state'] === 'waiting' && $stillWaiting['result_code'] === null, '"Still under processing" was kept as an answer: ' . json_encode($stillWaiting));
 $callback($liveQuery['k'], $liveRow);
-check($verify("D6-$run")['body']['data']['status'] === 'success', 'A prompt paid after "still under processing" was not "success".');
+check($verify("L1-$run")['body']['data']['status'] === 'success', 'A prompt paid after "still under processing" was not "success".');
+// A prompt Safaricom keeps "under processing" for more than 3 minutes never reached the phone (first real till,
+// 2026-12-20: held for 16+ minutes): the till stops waiting with a clear message. If Safaricom says paid after all, it is paid.
+check($prompt("L2-$run", '0700 000 004')['status'] === 200, 'A prompt could not be sent.');
+$pdo->exec("UPDATE daraja_payments SET created_at = UTC_TIMESTAMP() - INTERVAL 10 MINUTE WHERE shop_id = $ownerShop AND reference = 'L2-$run'");
+$gaveUp = $verify("L2-$run")['body'];
+check($gaveUp['data']['status'] === 'failed' && str_contains($gaveUp['message'], 'did not put the M-Pesa prompt on the phone'),
+    'A prompt held "under processing" for 10 minutes was not given up: ' . json_encode($gaveUp));
+check($verify("L2-$run")['body']['data']['status'] === 'failed', 'A given-up prompt did not stay failed.');
+$lateRow = (string) $pdo->query("SELECT checkout_request_id FROM daraja_payments WHERE shop_id = $ownerShop AND reference = 'L2-$run'")->fetchColumn();
+parse_str((string) parse_url($fake()['prompts'][$lateRow]['CallBackURL'], PHP_URL_QUERY), $lateQuery);
+$callback($lateQuery['k'], $lateRow);
+$callback($lateQuery['k'], $lateRow);
+check($verify("L2-$run")['body']['data']['status'] === 'failed', 'Safaricom\'s "still under processing" changed a given-up prompt.');
+$callback($lateQuery['k'], $lateRow);
+check($verify("L2-$run")['body']['data']['status'] === 'success', 'Safaricom\'s late "paid" did not win over giving up.');
 check(\Platform\Services\DarajaClient::stillProcessing('4999', '') && \Platform\Services\DarajaClient::stillProcessing('1', 'The transaction is being processed')
     && !\Platform\Services\DarajaClient::stillProcessing('1032', 'Request cancelled by user') && !\Platform\Services\DarajaClient::stillProcessing('1037', 'DS timeout user cannot be reached'),
     'Safaricom\'s "not over yet" answers were not told apart from real ones.');

@@ -29,6 +29,13 @@ final class MaintenanceService
                 $batchSize,
                 $maxBatches
             ),
+            'registration_attempts' => $this->deleteOlderThan(
+                'registration_attempts',
+                'attempted_at',
+                max(1, (int) ($this->config['join_attempt_retention_days'] ?? 7)),
+                $batchSize,
+                $maxBatches
+            ),
             'shop_invites' => $this->deleteOlderThan(
                 'shop_invites',
                 'expires_at',

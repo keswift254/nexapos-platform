@@ -37,7 +37,8 @@ class Auth
                    shops.account_number, shops.account_name, shops.subaccount_code,
                    shops.percentage_charge, shops.is_verified, shops.intasend_wallet_id,
                    shops.lan_sync_secret, shops.license_state, shops.license_valid_until,
-                   shops.license_checked_at
+                   shops.license_checked_at, shops.license_verified_state, shops.license_verified_at,
+                   shops.license_problem_since
             FROM clients
             JOIN shops ON shops.id = clients.shop_id
             WHERE clients.api_key_hash = ?

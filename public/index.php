@@ -17,6 +17,7 @@ use Platform\Core\Auth;
 use Platform\Core\Database;
 use Platform\Core\InviteCode;
 use Platform\Services\PaystackClient;
+use Platform\Services\ChemistFields;
 use Platform\Services\LiteCatalog;
 use Platform\Services\LiteReport;
 use Platform\Services\LiteSale;
@@ -33,6 +34,10 @@ use Platform\Services\SupportAttachments;
 use Platform\Services\MpesaSms;
 use Platform\Services\PaymentInbox;
 use Platform\Services\PaymentInboxRefusal;
+use Platform\Services\LicenseCheck;
+use Platform\Services\DarajaClient;
+use Platform\Services\DarajaPayments;
+use Platform\Services\DarajaVault;
 
 /**
  * The 10 SyncedColumns tables on the phone (see _syncedTableNames in
@@ -82,7 +87,10 @@ final class RevisionClash extends \RuntimeException
     }
 }
 
-/** True when a re-sent revision matches the stored one, ignoring device-local fields. */
+/**
+ * True when a re-sent revision matches the stored one, ignoring device-local fields and the Chemist features fields (see
+ * ChemistFields: a copy may know them when another does not).
+ */
 function revisionPayloadsMatch(string $tableName, $stored, array $incoming): bool
 {
     if (!is_array($stored)) {
@@ -91,7 +99,7 @@ function revisionPayloadsMatch(string $tableName, $stored, array $incoming): boo
     foreach (DEVICE_LOCAL_PAYLOAD_FIELDS[$tableName] ?? [] as $field) {
         unset($stored[$field], $incoming[$field]);
     }
-    return $stored == $incoming;
+    return ChemistFields::withoutThem($tableName, $stored) == ChemistFields::withoutThem($tableName, $incoming);
 }
 
 function jsonResponse(array $payload, int $status = 200): void
@@ -400,6 +408,107 @@ function requireAdmin(array $platformConfig): void
 }
 
 /**
+ * Stops here when the shop's license, as the license server knows it, is not active and the vendor has switched
+ * enforcement on (see LicenseCheck). [$what]: 'payments' answers 402; 'sync' answers 503 with Retry-After, which every
+ * app version and the Lite till treat as "try again later" - never 401/403, which the apps read as "this device was
+ * removed". Uploads (push_changes) are never refused: nothing a till records is lost.
+ */
+function refuseWithoutLicense(PDO $pdo, array $client, string $what): void
+{
+    static $settings = null;
+    try {
+        $settings ??= LicenseCheck::settings($pdo);
+    } catch (\Throwable $e) {
+        // The settings cannot be read (the table is not there yet): nothing is enforced.
+        error_log('[nexapos_platform] License settings unreadable: ' . $e->getMessage());
+        return;
+    }
+    $why = LicenseCheck::refusal($client, $settings, $what);
+    if ($why === null) {
+        return;
+    }
+    if ($what === 'sync') {
+        header('Retry-After: 3600');
+        jsonResponse(['success' => false, 'status' => false, 'reason' => 'license_required', 'message' => $why], 503);
+    }
+    jsonResponse(['success' => false, 'status' => false, 'reason' => 'license_required', 'message' => $why], 402);
+}
+
+/** Checks the shop's license with the license server again when the last check is older than the configured age. */
+function refreshShopLicenseIfOld(PDO $pdo, array $platformConfig, array $client, int $timeoutSeconds): void
+{
+    $checkedAt = $client['license_verified_at'] ?? null;
+    $maxAge = max(1, (int) ($platformConfig['license_check_max_age_hours'] ?? 6)) * 3600;
+    $at = is_string($checkedAt) ? strtotime($checkedAt . ' UTC') : false;
+    if ($at !== false && time() - $at < $maxAge) {
+        return;
+    }
+    try {
+        (new LicenseCheck($pdo, $platformConfig))->refresh([(int) $client['shop_id']], $timeoutSeconds);
+    } catch (\Throwable $e) {
+        error_log('[nexapos_platform] License check failed: ' . $e->getMessage());
+    }
+}
+
+/**
+ * The next number for the email Paystack is given for one of this shop's payments (s<shop>-<number>@nexapos.cc, see
+ * PaystackClient::customerEmail). Handed out one at a time from shop_payment_numbers - the row is locked while it is
+ * counted up - so every payment gets its own number, also when two tills start one at the same moment and when a prompt
+ * that failed is sent again. The first time a shop needs one it carries on from the shop's payments so far, so the
+ * addresses already used by the old running count are not handed out again. Only a label: if the number cannot be had
+ * it is made from the payment's own reference instead, and a payment is never stopped for it.
+ */
+function nextPaymentNumber(PDO $pdo, int $shopId, string $reference): int
+{
+    try {
+        $bump = $pdo->prepare('UPDATE shop_payment_numbers SET last_number = LAST_INSERT_ID(last_number + 1) WHERE shop_id = ?');
+        $bump->execute([$shopId]);
+        if ($bump->rowCount() !== 1) {
+            $pdo->prepare('INSERT IGNORE INTO shop_payment_numbers (shop_id, last_number)
+                SELECT ?, COUNT(*) FROM transactions t JOIN clients c ON c.id = t.client_id WHERE c.shop_id = ?')
+                ->execute([$shopId, $shopId]);
+            $bump->execute([$shopId]);
+        }
+        if ($bump->rowCount() === 1) {
+            $number = (int) $pdo->query('SELECT LAST_INSERT_ID()')->fetchColumn();
+            if ($number > 0) {
+                return $number;
+            }
+        }
+        error_log('[nexapos_platform] No payment number for shop ' . $shopId . '.');
+    } catch (\Throwable $e) {
+        error_log('[nexapos_platform] Could not number the shop\'s payment: ' . $e->getMessage());
+    }
+    return crc32($reference) % 1000000;
+}
+
+/**
+ * Stops here when the shop is on its free trial (LicenseCheck::onTrial), which is one device and cash only. [$what]:
+ * 'devices' (an invite code, or joining a shop) answers 409; 'payments' (M-Pesa prompt, card, till) answers 402. Both
+ * with reason 'trial' and words the app shows as they are - never 401/403, which the apps read as "this device was
+ * removed". Invites and joins ask the license server every time (rare, and a shop that has just started its trial must
+ * not slip through); payments trust a "no license" answer for LicenseCheck::TRIAL_RECHECK_SECONDS.
+ */
+function refuseDuringTrial(PDO $pdo, array $platformConfig, array $shop, string $what): void
+{
+    try {
+        $onTrial = (new LicenseCheck($pdo, $platformConfig))->onTrial($shop, $what === 'devices' ? 0 : LicenseCheck::TRIAL_RECHECK_SECONDS);
+    } catch (\Throwable $e) {
+        error_log('[nexapos_platform] Free trial check failed: ' . $e->getMessage());
+        return;
+    }
+    if (!$onTrial) {
+        return;
+    }
+    if ($what === 'devices') {
+        jsonResponse(['success' => false, 'status' => false, 'reason' => 'trial',
+            'message' => 'The free trial is for one device. Buy a license to use NexaPOS on more devices in this shop.'], 409);
+    }
+    jsonResponse(['success' => false, 'status' => false, 'reason' => 'trial',
+        'message' => 'During the free trial NexaPOS takes cash only. Buy a license to take M-Pesa and till payments.'], 402);
+}
+
+/**
  * Lazily creates this shop's IntaSend WORKING wallet on first use, so
  * collecting a payment never needs a separate "set up IntaSend" step the
  * way Paystack's subaccount does - see IntaSendClient::createWallet's
@@ -423,6 +532,24 @@ function ensureIntaSendWallet(PDO $pdo, array $client, IntaSendClient $intasend)
     $update = $pdo->prepare('UPDATE shops SET intasend_wallet_id = ? WHERE id = ?');
     $update->execute([$walletId, $client['shop_id']]);
     return $walletId;
+}
+
+/** The key store for shops' Daraja keys; answers 503 when the server cannot read or make its key. */
+function darajaVault(array $platformConfig): DarajaVault
+{
+    try {
+        return DarajaVault::fromConfig($platformConfig);
+    } catch (\RuntimeException $e) {
+        error_log('[nexapos_platform] ' . $e->getMessage());
+        jsonResponse(['success' => false, 'status' => false, 'message' => 'The server cannot keep Daraja keys just now. Try again later.'], 503);
+    }
+}
+
+/** Makes the DarajaClient for a shop's settings (Safaricom's address, or the configured stand-in for tests). */
+function darajaClientFor(array $platformConfig): callable
+{
+    $base = (string) ($platformConfig['daraja_api_base'] ?? '');
+    return static fn (array $settings): DarajaClient => new DarajaClient($base === '' ? $settings : ['base_url' => $base] + $settings);
 }
 
 set_exception_handler(function (\Throwable $e): void {
@@ -468,6 +595,25 @@ if ($method === 'OPTIONS') {
     }
     http_response_code(204);
     exit;
+}
+
+/**
+ * Safaricom's callback for an M-Pesa prompt sent on a shop's own Daraja keys (see DarajaPayments::callback): found by the
+ * token in its address, and never trusted on its own - it only makes us ask Safaricom now. Always answered "accepted".
+ */
+if (($action === 'sale_pay_notice' || $action === 'daraja_callback') && $method === 'POST') {
+    $rawPayload = (string) file_get_contents('php://input');
+    if ($rawPayload !== '' && strlen($rawPayload) <= 65_536) {
+        $payload = json_decode($rawPayload, true);
+        if (is_array($payload)) {
+            try {
+                DarajaPayments::callback($pdo, (string) ($_GET['k'] ?? $_GET['token'] ?? ''), $payload, darajaVault($platformConfig), darajaClientFor($platformConfig));
+            } catch (\Throwable $e) {
+                error_log('[nexapos_platform] Daraja callback failed: ' . $e->getMessage());
+            }
+        }
+    }
+    jsonResponse(['ResultCode' => 0, 'ResultDesc' => 'Accepted']);
 }
 
 if ($action === 'paystack_webhook' && $method === 'POST') {
@@ -602,6 +748,7 @@ if ($action === 'payment_inbox_sources' && $method === 'GET') {
 // password of an administrator of the shop, checked here against the shop's own users - not just a device of the shop.
 if ($action === 'payment_inbox_add_source' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     $body = requestBody();
     try {
         $admin = PaymentInbox::requireAdmin($pdo, (int) $client['shop_id'], (string) ($body['user_id'] ?? ''), (string) ($body['password'] ?? ''));
@@ -649,6 +796,7 @@ if ($action === 'payment_inbox_check' && $method === 'GET') {
 // Uses a code on one sale (see PaymentInbox::claim).
 if ($action === 'payment_inbox_claim' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     $body = requestBody();
     $code = paymentInboxCode($body['code'] ?? '');
     $saleId = (string) ($body['sale_id'] ?? '');
@@ -689,6 +837,78 @@ if ($action === 'payment_inbox_release' && $method === 'POST') {
     $body = requestBody();
     $code = paymentInboxCode($body['code'] ?? '');
     jsonResponse(['success' => true, 'released' => PaymentInbox::release($pdo, (int) $client['shop_id'], $code, (string) ($body['sale_id'] ?? ''))]);
+}
+
+// The nexapos.cc shop (2026-12-19). Its orders live on the licence server: when a customer pays the owner's till or
+// paybill, the owner's till phone passes Safaricom's message on to the owner's own shop's inbox here, and the licence
+// server - with the admin secret, never a browser - reads it and uses a code on ONE website order, exactly as a till
+// uses a code on one sale (so no till can use that payment again, and no order can use a till's).
+if (str_starts_with($action, 'store_inbox_')) {
+    requireAdmin($platformConfig);
+    $body = $method === 'POST' ? requestBody() : [];
+    $storeShopId = (int) ($method === 'POST' ? ($body['shop_id'] ?? 0) : ($_GET['shop_id'] ?? 0));
+    if ($action === 'store_inbox_shops' && $method === 'GET') {
+        jsonResponse(['success' => true, 'shops' => PaymentInbox::shopsWithPhones($pdo)]);
+    }
+    if ($storeShopId <= 0) {
+        jsonResponse(['success' => false, 'reason' => 'bad_request', 'message' => 'shop_id is required.'], 422);
+    }
+    // The owner's till phones, set up from the shop admin page (the same keys a shop's administrator makes in the app).
+    // A key is answered ONCE, when the phone is added; whoever holds it can pass messages on to that shop's inbox.
+    if (in_array($action, ['store_inbox_phones', 'store_inbox_add_phone', 'store_inbox_remove_phone'], true)) {
+        $shopName = $pdo->prepare('SELECT business_name FROM shops WHERE id = ?');
+        $shopName->execute([$storeShopId]);
+        $name = $shopName->fetchColumn();
+        if ($name === false) {
+            jsonResponse(['success' => false, 'reason' => 'not_found', 'message' => 'There is no shop number ' . $storeShopId . '.'], 404);
+        }
+        $shop = ['id' => $storeShopId, 'name' => (string) ($name ?? '')];
+        if ($action === 'store_inbox_phones' && $method === 'GET') {
+            jsonResponse(['success' => true, 'shop' => $shop, 'phones' => PaymentInbox::sources($pdo, $storeShopId), 'max_phones' => PaymentInbox::MAX_SOURCES]);
+        }
+        if ($action === 'store_inbox_add_phone' && $method === 'POST') {
+            try {
+                $added = PaymentInbox::addSource($pdo, $storeShopId, null, (string) ($body['label'] ?? ''), 'NexaPOS shop admin');
+            } catch (PaymentInboxRefusal $refusal) {
+                paymentInboxRefused($refusal);
+            }
+            jsonResponse(['success' => true, 'shop' => $shop, 'key' => $added['key'], 'phone' => $added['source']], 201);
+        }
+        if ($action === 'store_inbox_remove_phone' && $method === 'POST') {
+            if (!PaymentInbox::removeSource($pdo, $storeShopId, (int) ($body['phone_id'] ?? 0))) {
+                jsonResponse(['success' => false, 'reason' => 'not_found', 'message' => 'The shop has no such phone.'], 404);
+            }
+            jsonResponse(['success' => true, 'shop' => $shop, 'phones' => PaymentInbox::sources($pdo, $storeShopId)]);
+        }
+    }
+    if ($action === 'store_inbox_payments' && $method === 'GET') {
+        $since = (string) ($_GET['since'] ?? '');
+        $oldest = gmdate('Y-m-d H:i:s', time() - 30 * 86400);
+        if (preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $since) !== 1 || $since < $oldest) {
+            $since = $oldest;
+        }
+        jsonResponse(['success' => true, 'server_time' => gmdate('Y-m-d H:i:s'), 'payments' => PaymentInbox::unclaimedSince($pdo, $storeShopId, $since)]);
+    }
+    if ($action === 'store_inbox_find' && $method === 'GET') {
+        $code = paymentInboxCode($_GET['code'] ?? '');
+        jsonResponse(['success' => true, 'code' => $code, 'payment' => PaymentInbox::find($pdo, $storeShopId, $code)]);
+    }
+    if ($action === 'store_inbox_claim' && $method === 'POST') {
+        $code = paymentInboxCode($body['code'] ?? '');
+        $orderNumber = (string) ($body['order_number'] ?? '');
+        $amount = $body['amount_cents'] ?? null;
+        if (preg_match('/^NX\d{6}-[A-Z0-9]{4}$/', $orderNumber) !== 1 || !is_int($amount) || $amount <= 0) {
+            jsonResponse(['success' => false, 'reason' => 'bad_request', 'message' => 'order_number and amount_cents (a whole number above 0) are required.'], 422);
+        }
+        try {
+            // the message must be there (never a code on the customer's word); the licence server judges the amount
+            $claimed = PaymentInbox::claim($pdo, $storeShopId, null, $code, PaymentInbox::websiteOrderSaleId($orderNumber), 'Website order ' . $orderNumber, $amount, true, true);
+        } catch (PaymentInboxRefusal $refusal) {
+            paymentInboxRefused($refusal);
+        }
+        jsonResponse(['success' => true, 'payment' => $claimed['payment']]);
+    }
+    jsonResponse(['success' => false, 'message' => 'Unknown action.'], 404);
 }
 
 // Customer support tickets. Every action is authenticated and shop-scoped:
@@ -1265,6 +1485,28 @@ if ($action === 'run_maintenance' && $method === 'POST') {
  * has no self-revoke guard (an admin isn't authenticating as a
  * device), so it can target any device in any shop.
  */
+/**
+ * Retires a shop's LAN key once a device leaves it (revoked, or moved to another shop). Every device of a shop
+ * encrypts its LAN sync with the one shop key (see lan_sync_credentials), so a removed till - a lost phone, a
+ * former employee's PC - would otherwise keep reading and writing the shop's data over the shop's Wi-Fi for good.
+ * The next device to ask lan_sync_credentials makes a new key; every device still in the shop asks at least every
+ * two minutes while it is online. A till that only ever reaches the shop over the LAN needs to be online once.
+ */
+function retireShopLanKey(PDO $pdo, int $shopId): void
+{
+    if ($shopId > 0) {
+        $pdo->prepare('UPDATE shops SET lan_sync_secret = NULL WHERE id = ?')->execute([$shopId]);
+    }
+}
+
+/** The shop a device (by its clients.id) belongs to, or 0. */
+function shopOfClient(PDO $pdo, int $clientId): int
+{
+    $stmt = $pdo->prepare('SELECT shop_id FROM clients WHERE id = ?');
+    $stmt->execute([$clientId]);
+    return (int) $stmt->fetchColumn();
+}
+
 if ($action === 'admin_revoke_device' && $method === 'POST') {
     $platformConfig = require __DIR__ . '/../config/platform.php';
     requireAdmin($platformConfig);
@@ -1279,6 +1521,7 @@ if ($action === 'admin_revoke_device' && $method === 'POST') {
     if ($update->rowCount() !== 1) {
         jsonResponse(['success' => false, 'message' => 'Device not found, or already disabled.'], 404);
     }
+    retireShopLanKey($pdo, shopOfClient($pdo, $clientId));
     jsonResponse(['success' => true]);
 }
 
@@ -1311,6 +1554,9 @@ if ($action === 'admin_revoke_device_by_device_id' && $method === 'POST') {
         UPDATE shops SET license_state = 'revoked', license_valid_until = NULL, license_checked_at = ?
         WHERE id = (SELECT shop_id FROM (SELECT shop_id FROM clients WHERE device_id = ? AND is_owner = 1) AS owner_shop)
     ")->execute([(int) floor(microtime(true) * 1000), $deviceId]);
+    $revokedShop = $pdo->prepare('SELECT shop_id FROM clients WHERE device_id = ?');
+    $revokedShop->execute([$deviceId]);
+    retireShopLanKey($pdo, (int) $revokedShop->fetchColumn());
     jsonResponse(['success' => true]);
 }
 
@@ -1370,7 +1616,38 @@ if ($action === 'admin_revoke_shop' && $method === 'POST') {
     }
     $update = $pdo->prepare("UPDATE clients SET status = 'disabled' WHERE shop_id = ? AND status != 'disabled'");
     $update->execute([$shopId]);
+    retireShopLanKey($pdo, $shopId);
     jsonResponse(['success' => true, 'devices_revoked' => $update->rowCount()]);
+}
+
+/**
+ * The vendor's license check (see LicenseCheck): every shop with what its main device says, what the license server
+ * says, which device holds the license, and whether - and from when - anything would be refused.
+ */
+if ($action === 'admin_license_report' && $method === 'GET') {
+    requireAdmin($platformConfig);
+    jsonResponse(['success' => true] + (new LicenseCheck($pdo, $platformConfig))->report());
+}
+
+/** Checks every shop (or one: {"shop_id": n}) with the license server now, then answers the report. */
+if ($action === 'admin_license_check' && $method === 'POST') {
+    requireAdmin($platformConfig);
+    $shopId = (int) (requestBody()['shop_id'] ?? 0);
+    $check = new LicenseCheck($pdo, $platformConfig);
+    $result = $check->refresh($shopId > 0 ? [$shopId] : null);
+    jsonResponse(['success' => true, 'check' => $result] + $check->report());
+}
+
+/** Switches enforcement: {"mode": "off" | "payments" | "full", "grace_days": 0-90}. */
+if ($action === 'admin_license_settings' && $method === 'POST') {
+    requireAdmin($platformConfig);
+    $body = requestBody();
+    try {
+        LicenseCheck::saveSettings($pdo, (string) ($body['mode'] ?? ''), is_int($body['grace_days'] ?? null) ? $body['grace_days'] : -1);
+    } catch (InvalidArgumentException $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], 422);
+    }
+    jsonResponse(['success' => true, 'settings' => LicenseCheck::settings($pdo)]);
 }
 
 if ($action === 'register_device' && $method === 'POST') {
@@ -1452,11 +1729,24 @@ if ($action === 'register_device' && $method === 'POST') {
                     $pdo->rollBack();
                     jsonResponse(['success' => false, 'message' => 'registration_secret is required.'], 422);
                 }
+                // Anyone may call this and each new device creates a shop: a limit per network address and in all.
+                // A device getting its own registration back (above) is never counted.
+                $registrationIp = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+                $perIp = $pdo->prepare('SELECT COUNT(*) FROM registration_attempts WHERE ip_address = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+                $perIp->execute([$registrationIp]);
+                $overall = $pdo->query('SELECT COUNT(*) FROM registration_attempts WHERE attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR)');
+                if ((int) $perIp->fetchColumn() >= max(1, (int) ($platformConfig['registrations_per_ip_per_hour'] ?? 30))
+                    || (int) $overall->fetchColumn() >= max(1, (int) ($platformConfig['registrations_per_hour'] ?? 600))) {
+                    $pdo->rollBack();
+                    header('Retry-After: 900');
+                    jsonResponse(['success' => false, 'message' => 'Too many new devices were set up from this connection just now. Please try again in a little while.'], 429);
+                }
                 $registrationSecretHash = hash('sha256', $registrationSecret);
                 $pdo->exec('INSERT INTO shops () VALUES ()');
                 $shopId = (int) $pdo->lastInsertId();
                 $insert = $pdo->prepare('INSERT INTO clients (device_id, device_label, api_key_hash, registration_secret_hash, shop_id, is_owner, channel) VALUES (?, ?, ?, ?, ?, 1, ?)');
                 $insert->execute([$deviceId, $deviceLabel, $apiKeyHash, $registrationSecretHash, $shopId, $channel]);
+                $pdo->prepare('INSERT INTO registration_attempts (ip_address, attempted_at) VALUES (?, UTC_TIMESTAMP())')->execute([$registrationIp]);
             }
             $pdo->commit();
             break;
@@ -1576,6 +1866,17 @@ if ($action === 'join_shop' && $method === 'POST') {
         jsonResponse(['success' => false, 'message' => 'This device already belongs to a shop with other devices.'], 409);
     }
 
+    // The free trial is for one device: joining a shop that is on its trial is refused - also with a code made before
+    // the license server could say so. Asked here, before the claim below: no network call inside its transaction.
+    $peek = $pdo->prepare('SELECT s.id AS shop_id, s.license_verified_state, s.license_verified_at
+        FROM shop_invites i JOIN shops s ON s.id = i.shop_id
+        WHERE i.code = ? AND i.used_at IS NULL AND i.expires_at > UTC_TIMESTAMP()');
+    $peek->execute([$code]);
+    $target = $peek->fetch(PDO::FETCH_ASSOC);
+    if ($target && (int) $target['shop_id'] !== (int) $client['shop_id']) {
+        refuseDuringTrial($pdo, $platformConfig, $target, 'devices');
+    }
+
     // Atomic claim: an UPDATE that only succeeds once, so two concurrent
     // redemptions of the same code can never both pass (no separate
     // SELECT-then-UPDATE race).
@@ -1657,6 +1958,8 @@ if ($action === 'leave_shop' && $method === 'POST') {
         $newShopId = (int) $pdo->lastInsertId();
         $update = $pdo->prepare('UPDATE clients SET shop_id = ?, is_owner = 1 WHERE id = ?');
         $update->execute([$newShopId, $client['id']]);
+        // The device left: the shop it left gets a new LAN key (see retireShopLanKey).
+        retireShopLanKey($pdo, (int) $client['shop_id']);
         $pdo->commit();
     } catch (\Throwable $e) {
         if ($pdo->inTransaction()) {
@@ -1674,6 +1977,8 @@ if ($action === 'generate_invite' && $method === 'POST') {
         jsonResponse(['success' => false, 'message' => 'Only the shop owner can invite devices.'], 403);
     }
     $platformConfig = require __DIR__ . '/../config/platform.php';
+    // The free trial is for one device: no invite code (and so no LAN invite either) while the shop is on it.
+    refuseDuringTrial($pdo, $platformConfig, $client, 'devices');
     $expiryMinutes = (int) $platformConfig['sync_invite_expiry_minutes'];
 
     $code = InviteCode::generate($pdo);
@@ -1739,6 +2044,7 @@ if ($action === 'revoke_device' && $method === 'POST') {
     if ($update->rowCount() !== 1) {
         jsonResponse(['success' => false, 'message' => 'Device not found, or already disabled.'], 404);
     }
+    retireShopLanKey($pdo, (int) $client['shop_id']);
     jsonResponse(['success' => true]);
 }
 
@@ -1767,6 +2073,12 @@ if ($action === 'push_changes' && $method === 'POST') {
     $sourceClient = $pdo->prepare('
         SELECT id FROM clients
         WHERE shop_id = ? AND device_id = ? AND channel = \'native\' AND status != \'disabled\'
+        LIMIT 1
+    ');
+    $previousRevision = $pdo->prepare('
+        SELECT payload FROM sync_changes
+        WHERE shop_id = ? AND table_name = ? AND row_id = ?
+        ORDER BY id DESC
         LIMIT 1
     ');
 
@@ -1812,7 +2124,8 @@ if ($action === 'push_changes' && $method === 'POST') {
                 }
             }
             try {
-                SyncGuard::check($newChanges, (string) $client['device_id'], $storedRow, $storedItems, $refundsOf);
+                SyncGuard::check($newChanges, (string) $client['device_id'], $storedRow, $storedItems, $refundsOf,
+                    ChemistFields::shopHasThemOn($pdo, (int) $client['shop_id']));
             } catch (SyncGuardViolation $violation) {
                 throw new \RuntimeException($violation->getMessage());
             }
@@ -1897,6 +2210,16 @@ if ($action === 'push_changes' && $method === 'POST') {
                 }
                 continue;
             }
+            if (ChemistFields::needsCarry($tableName, $payload)) {
+                // From a till running an app older than 1.0.100: keep the Chemist features fields it does not know.
+                $previousRevision->execute([$client['shop_id'], $tableName, $rowId]);
+                $previousJson = $previousRevision->fetchColumn();
+                $previous = is_string($previousJson) ? json_decode($previousJson, true) : null;
+                $carried = ChemistFields::carryForward($tableName, $payload, is_array($previous) ? $previous : null);
+                if ($carried !== $payload) {
+                    $encodedPayload = json_encode($carried, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+                }
+            }
             $insert->execute([
                 $client['shop_id'], $tableName, $rowId, $sourceDeviceId, $localRev, $updatedAt,
                 $encodedPayload,
@@ -1932,6 +2255,22 @@ if ($action === 'push_changes' && $method === 'POST') {
     }
 
     jsonResponse(['success' => true, 'count' => count($changes), 'recommended_batch_size' => 200]);
+}
+
+// Chemist features (app 1.0.100): what the shop knows of the new fields, for a till that ran an older version while
+// others used them and so missed them (see ChemistFields::known). Asked once per till after it updates.
+if ($action === 'chemist_fields' && $method === 'GET') {
+    $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
+    if ($client['channel'] === 'lite') {
+        jsonResponse(['success' => false, 'message' => 'Not for lite tills.'], 403);
+    }
+    $table = (string) ($_GET['table'] ?? '');
+    if (!isset(ChemistFields::FIELDS[$table])) {
+        jsonResponse(['success' => false, 'message' => 'Unknown table.'], 422);
+    }
+    $known = ChemistFields::known($pdo, (int) $client['shop_id'], $table, max(0, (int) ($_GET['after'] ?? 0)));
+    jsonResponse(['success' => true, 'table' => $table, 'records' => $known['records'], 'next' => $known['next']]);
 }
 
 if ($action === 'lan_sync_credentials' && $method === 'GET') {
@@ -1970,6 +2309,7 @@ if ($action === 'lan_sync_credentials' && $method === 'GET') {
 
 if ($action === 'start_sync_snapshot' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     $snapshot = SyncSnapshot::start($pdo, $client);
     if (!empty($snapshot['building'])) {
         // Not an error: the app shows this text and asks again in a few seconds.
@@ -1988,6 +2328,7 @@ if ($action === 'discard_sync_snapshot' && $method === 'POST') {
 
 if ($action === 'pull_sync_snapshot' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     $snapshot = SyncSnapshot::page($pdo, $client, (string) ($_GET['snapshot_id'] ?? ''), max(0, (int) ($_GET['after'] ?? 0)));
     if ($snapshot === null) jsonResponse(['success' => false, 'message' => 'Initial sync snapshot expired. Retry to resume with a fresh snapshot.'], 410);
     jsonResponse(['success' => true] + $snapshot);
@@ -1998,6 +2339,7 @@ if ($action === 'pull_sync_snapshot' && $method === 'GET') {
 // instead of making the iPad pull and merge the shop's whole sync history.
 if ($action === 'lite_catalog' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     if ($client['channel'] !== 'lite') {
         jsonResponse(['success' => false, 'message' => 'The shop catalog view is only for lite tills.'], 403);
     }
@@ -2015,6 +2357,7 @@ if ($action === 'lite_catalog' && $method === 'GET') {
 // time and sends it as UTC instants (sales) and plain dates (expenses); this only compares.
 if ($action === 'lite_report' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     if ($client['channel'] !== 'lite') {
         jsonResponse(['success' => false, 'message' => 'The shop report view is only for lite tills.'], 403);
     }
@@ -2044,6 +2387,7 @@ if ($action === 'lite_report' && $method === 'GET') {
 // offer a refund of a sale that any device of the shop made. Read-only.
 if ($action === 'lite_sale' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     if ($client['channel'] !== 'lite') {
         jsonResponse(['success' => false, 'message' => 'The shop sale view is only for lite tills.'], 403);
     }
@@ -2063,6 +2407,7 @@ if ($action === 'lite_sale' && $method === 'GET') {
 // `bounds` are their edges as UTC instants and `dates` the same edges as plain dates (one more edge than periods).
 if ($action === 'lite_dashboard' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     if ($client['channel'] !== 'lite') {
         jsonResponse(['success' => false, 'message' => 'The shop dashboard view is only for lite tills.'], 403);
     }
@@ -2093,6 +2438,7 @@ if ($action === 'lite_dashboard' && $method === 'GET') {
 
 if ($action === 'pull_changes' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'sync');
     $since = max(0, (int) ($_GET['since'] ?? 0));
 
     $stmt = $pdo->prepare('
@@ -2122,8 +2468,41 @@ if ($action === 'pull_changes' && $method === 'GET') {
     jsonResponse(['success' => true, 'changes' => $changes, 'next_cursor' => $nextCursor, 'has_more' => count($rows) === 500]);
 }
 
+/**
+ * Settings > Payment Settings (app 2.1.16): how the shop takes M-Pesa prompts - Paystack, its own Daraja keys, or both
+ * with one chosen. Every device of the shop may read it (never the keys: only their last 4 characters).
+ */
+if ($action === 'payment_options' && $method === 'GET') {
+    $client = Auth::requireClient($pdo);
+    jsonResponse(['success' => true] + DarajaPayments::publicView(DarajaPayments::options($pdo, (int) $client['shop_id'])));
+}
+
+/**
+ * Changing them is for the shop's main device only, in the installed app (the same rule as the payout details): where the
+ * shop's money goes. New Daraja keys are tried with Safaricom before they are kept.
+ */
+if ($action === 'payment_options_save' && $method === 'POST') {
+    $client = Auth::requireClient($pdo);
+    if (!$client['is_owner']) {
+        jsonResponse(['success' => false, 'message' => 'Only the device that originally set up this shop can change the payment settings.'], 403);
+    }
+    if (in_array($client['channel'], ['browser', 'lite'], true)) {
+        jsonResponse(['success' => false, 'message' => 'Payment settings cannot be changed from a browser session. Use the installed app on a phone or PC instead.'], 403);
+    }
+    refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
+    try {
+        $saved = DarajaPayments::save($pdo, (int) $client['shop_id'], (int) $client['id'], requestBody(), darajaVault($platformConfig), darajaClientFor($platformConfig));
+    } catch (\InvalidArgumentException $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], 422);
+    }
+    jsonResponse(['success' => true] + DarajaPayments::publicView($saved));
+}
+
 if ($action === 'save_settlement_details' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     // Redirecting where a shop's real money gets paid out is far more
     // consequential than the sync access every joined device needs -
     // see clients.is_owner's schema comment for the full story. A
@@ -2194,6 +2573,9 @@ if ($action === 'save_settlement_details' && $method === 'POST') {
 
 if ($action === 'client_status' && $method === 'GET') {
     $client = Auth::requireClient($pdo);
+    // Never refused for the license (the apps read a refusal here as "this device was removed"): it only keeps the
+    // shop's license check fresh, briefly, when it is old.
+    refreshShopLicenseIfOld($pdo, $platformConfig, $client, 5);
     // A browser client never sees where a shop's money actually goes -
     // not even read-only, not even as the shop's own owner (see
     // save_settlement_details' matching gate and clients.channel's
@@ -2288,6 +2670,9 @@ if ($action === 'report_shop_license' && $method === 'POST') {
         WHERE id = ? AND (license_checked_at IS NULL OR license_checked_at <= ?)
     ');
     $update->execute([$state, $validUntil, $checkedAt, $client['shop_id'], $checkedAt]);
+    // What the main device says is kept for its joined devices; what counts for the platform is asked of the license
+    // server itself (LicenseCheck) - at most every few hours per shop.
+    refreshShopLicenseIfOld($pdo, $platformConfig, $client, 8);
     jsonResponse(['success' => true]);
 }
 
@@ -2323,11 +2708,16 @@ if ($action === 'list_banks' && $method === 'GET') {
 
 if ($action === 'initialize_transaction' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     // $client['status'] is a per-device fact (registration grace window,
     // admin disable - the latter already rejected inside requireClient)
     // and no longer means "settled" now that settlement is shop-scoped -
     // subaccount_code is the only real gate, and it's the same for every
     // device in this shop regardless of which one filled the form in.
+    if (!DarajaPayments::options($pdo, (int) $client['shop_id'])['paystack_enabled']) {
+        jsonResponse(['status' => false, 'message' => 'Paystack is turned off in Settings > Payment Settings.'], 422);
+    }
     if (empty($client['subaccount_code'])) {
         jsonResponse(['status' => false, 'message' => 'Complete payment settings before accepting Paystack payments.'], 422);
     }
@@ -2348,18 +2738,9 @@ if ($action === 'initialize_transaction' && $method === 'POST') {
     $metadata = ['client_id' => $client['id'], 'device_label' => $client['device_label'], 'source' => 'NexaPOS'];
 
     // $email is the shop's shared default (every app sends it). Paystack blocks a business that
-    // sends one address for all its payments, so it is replaced by a per-customer / per-payment one:
-    // s<shop>-<this shop's running payment number>. The number is only a label - if the count
-    // cannot be read it is derived from the reference instead, and it never stops a payment.
-    try {
-        $countStmt = $pdo->prepare('SELECT COUNT(*) FROM transactions t JOIN clients c ON c.id = t.client_id WHERE c.shop_id = ?');
-        $countStmt->execute([(int) $client['shop_id']]);
-        $paymentNumber = (int) $countStmt->fetchColumn() + 1;
-    } catch (\Throwable $e) {
-        error_log('[nexapos_platform] Could not count the shop\'s payments: ' . $e->getMessage());
-        $paymentNumber = crc32($reference) % 1000000;
-    }
-    $paystackEmail = PaystackClient::customerEmail((int) $client['shop_id'], $paymentNumber, trim((string) ($body['customer_phone'] ?? '')));
+    // sends one address for all its payments, so it is replaced by the payment's own:
+    // s<shop>-<the payment's number> - never the customer's phone number (owner, 2026-12-05).
+    $paystackEmail = PaystackClient::customerEmail((int) $client['shop_id'], nextPaymentNumber($pdo, (int) $client['shop_id'], $reference));
 
     try {
         $result = (new PaystackClient())->initializeTransaction($amount, $reference, $paystackEmail, $currency, $client['subaccount_code'], $metadata, ($body['return_to_app'] ?? false) === true, ($body['return_to'] ?? '') === 'web', ($body['return_to'] ?? '') === 'lite');
@@ -2400,6 +2781,34 @@ if ($action === 'initialize_transaction' && $method === 'POST') {
  */
 if ($action === 'charge_mobile_money' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
+    // Settings > Payment Settings (app 2.1.16): the prompt goes the way the shop chose - Paystack (as before), or its own
+    // Safaricom Daraja keys. Every app and the lite till ask the same way and check it with verify_transaction.
+    $paymentOptions = DarajaPayments::options($pdo, (int) $client['shop_id']);
+    $promptRoute = DarajaPayments::promptRoute($paymentOptions);
+    if ($promptRoute === null) {
+        jsonResponse(['status' => false, 'message' => 'M-Pesa prompts are turned off in Settings > Payment Settings.'], 422);
+    }
+    if ($promptRoute === 'daraja') {
+        $body = requestBody();
+        $amount = (int) ($body['amount'] ?? 0);
+        $reference = trim((string) ($body['reference'] ?? ''));
+        $currency = trim((string) ($body['currency'] ?? '')) ?: 'KES';
+        $phone = PaystackClient::mpesaPhone((string) ($body['phone'] ?? ''));
+        if ($amount < 1 || $amount > 100_000_000 || $reference === '' || strlen($reference) > 60) {
+            jsonResponse(['status' => false, 'message' => 'amount and reference are required.'], 422);
+        }
+        if ($currency !== 'KES') {
+            jsonResponse(['status' => false, 'message' => 'M-Pesa prompts are only for payments in KES.'], 422);
+        }
+        if ($phone === null) {
+            jsonResponse(['status' => false, 'message' => 'Enter the customer\'s Kenyan mobile number, like 0712 345 678.'], 422);
+        }
+        [$httpStatus, $answer] = DarajaPayments::send($pdo, $client, $paymentOptions, darajaVault($platformConfig), darajaClientFor($platformConfig),
+            $amount, $reference, $phone, (string) ($platformConfig['public_url'] ?? ''));
+        jsonResponse($answer, $httpStatus);
+    }
     if (empty($client['subaccount_code'])) {
         jsonResponse(['status' => false, 'message' => 'Complete payment settings before accepting Paystack payments.'], 422);
     }
@@ -2432,15 +2841,8 @@ if ($action === 'charge_mobile_money' && $method === 'POST') {
     }
 
     $metadata = ['client_id' => $client['id'], 'device_label' => $client['device_label'], 'source' => 'NexaPOS'];
-    try {
-        $countStmt = $pdo->prepare('SELECT COUNT(*) FROM transactions t JOIN clients c ON c.id = t.client_id WHERE c.shop_id = ?');
-        $countStmt->execute([(int) $client['shop_id']]);
-        $paymentNumber = (int) $countStmt->fetchColumn() + 1;
-    } catch (\Throwable $e) {
-        error_log('[nexapos_platform] Could not count the shop\'s payments: ' . $e->getMessage());
-        $paymentNumber = crc32($reference) % 1000000;
-    }
-    $paystackEmail = PaystackClient::customerEmail((int) $client['shop_id'], $paymentNumber, $phone);
+    // The payment's own address, s<shop>-<the payment's number> - never the customer's phone number.
+    $paystackEmail = PaystackClient::customerEmail((int) $client['shop_id'], nextPaymentNumber($pdo, (int) $client['shop_id'], $reference));
 
     try {
         $result = (new PaystackClient())->chargeMpesa($amount, $reference, $paystackEmail, $currency, $client['subaccount_code'], $metadata, $phone);
@@ -2478,6 +2880,13 @@ if ($action === 'verify_transaction' && $method === 'GET') {
     if ($reference === '') {
         jsonResponse(['status' => false, 'message' => 'reference is required.'], 422);
     }
+    // A prompt sent on the shop's own Daraja keys: answered in Paystack's words, after asking Safaricom when it is not over.
+    $darajaPayment = DarajaPayments::find($pdo, (int) $client['shop_id'], $reference);
+    if ($darajaPayment !== null) {
+        $darajaPayment = DarajaPayments::refresh($pdo, $darajaPayment, DarajaPayments::options($pdo, (int) $client['shop_id']),
+            darajaVault($platformConfig), darajaClientFor($platformConfig));
+        jsonResponse(DarajaPayments::verifyAnswer($darajaPayment));
+    }
 
     try {
         $paystack = new PaystackClient();
@@ -2506,6 +2915,8 @@ if ($action === 'verify_transaction' && $method === 'GET') {
  */
 if ($action === 'intasend_collect' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
+    refuseWithoutLicense($pdo, $client, 'payments');
+    refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     $body = requestBody();
     $amount = (int) ($body['amount'] ?? 0);
     $reference = trim((string) ($body['reference'] ?? ''));

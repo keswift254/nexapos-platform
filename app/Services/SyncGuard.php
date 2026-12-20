@@ -56,10 +56,24 @@ final class SyncGuard
     private const REFUND_ROLE_IDS = ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'];
     private const MAX_REFUND_REASON = 200;
 
-    /** Fields the app only writes on a refund (null or absent on every other record). */
+    /**
+     * Fields the app only writes on a refund (null or absent on every other record), the Chemist features ones, and a sale
+     * line's price type (app 1.0.101: the price it was sold at, 'retail' or 'wholesale'; absent on a lite till's lines).
+     */
     private const OPTIONAL_KEYS = [
-        'sales' => ['refundOfSaleId', 'refundReason'],
-        'sale_items' => ['refundOfItemId'],
+        'sales' => ['refundOfSaleId', 'refundReason', 'patientName', 'prescriberName', 'prescriptionNumber'],
+        'sale_items' => ['refundOfItemId', 'packName', 'packUnits', 'priceType'],
+        'stock_movements' => ['batchNumber', 'expiryDate'],
+    ];
+
+    /**
+     * Chemist features (app 1.0.100): a prescription on a sale, a line of packs, the batch of stock received. The app
+     * writes them (null when not used); a lite till cannot record any of them, so on its records they are null or absent.
+     */
+    private const CHEMIST_KEYS = [
+        'sales' => ['patientName', 'prescriberName', 'prescriptionNumber'],
+        'sale_items' => ['packName', 'packUnits'],
+        'stock_movements' => ['batchNumber', 'expiryDate'],
     ];
 
     private const COMMON_KEYS = ['id', 'createdAt', 'updatedAt', 'deletedAt', 'localRev', 'createdByDeviceId', 'syncState'];
@@ -76,9 +90,11 @@ final class SyncGuard
      * @param callable(string,string):?array $stored latest stored payload of a row of this shop, or null
      * @param callable(string):array<int,array> $storedItems stored sale_items payloads of a sale of this shop
      * @param (callable(string):array<int,array>)|null $refundsOf the refunds (paid sales of type 'refund') already recorded against a sale of this shop
+     * @param bool $chemistOn the shop has Settings > Chemist features on: a prescription-only medicine is sold on the main
+     *   till only (it records the prescription; a lite till cannot)
      * @throws SyncGuardViolation
      */
-    public static function check(array $changes, string $deviceId, callable $stored, callable $storedItems, ?callable $refundsOf = null): void
+    public static function check(array $changes, string $deviceId, callable $stored, callable $storedItems, ?callable $refundsOf = null, bool $chemistOn = false): void
     {
         $refundsOf ??= static fn (string $saleId): array => [];
         if (count($changes) > self::MAX_CHANGES) {
@@ -128,7 +144,7 @@ final class SyncGuard
                 continue;
             }
             if ($previous === null) {
-                self::checkNewSale($sale, $rows, $claimed, $stored);
+                self::checkNewSale($sale, $rows, $claimed, $stored, $chemistOn);
             } else {
                 self::checkSaleUpdate($sale, $previous, $rows, $claimed, $returnExpected, $stored, $storedItems);
             }
@@ -173,6 +189,11 @@ final class SyncGuard
         $extra = array_diff($actual, $expected, $optional);
         if ($missing || $extra) {
             self::fail("$label ($table) has the wrong fields" . ($missing ? '; missing ' . implode(', ', $missing) : '') . ($extra ? '; unexpected ' . implode(', ', $extra) : '') . '.');
+        }
+        foreach (self::CHEMIST_KEYS[$table] ?? [] as $key) {
+            if (($payload[$key] ?? null) !== null) {
+                self::fail("$label: a lite till cannot record prescriptions, packs or batches.");
+            }
         }
 
         self::uuid($payload['id'], "$label id");
@@ -277,6 +298,13 @@ final class SyncGuard
         if ($i['productId'] === null && $i['unitPriceCents'] < 1) {
             self::fail("$label: a manual line needs a price.");
         }
+        // The price a product line was sold at (app 1.0.101); a manual line has its own price, so none.
+        if (($i['priceType'] ?? null) !== null) {
+            if ($i['productId'] === null) {
+                self::fail("$label: a manual line has no price type.");
+            }
+            self::member($i['priceType'], self::SALE_TYPES, "$label priceType");
+        }
     }
 
     private static function checkPayment(array $p, string $label): void
@@ -375,7 +403,7 @@ final class SyncGuard
 
     // ---- a new sale as a whole -------------------------------------------------------------
 
-    private static function checkNewSale(array $sale, array $rows, array &$claimed, callable $stored): void
+    private static function checkNewSale(array $sale, array $rows, array &$claimed, callable $stored, bool $chemistOn = false): void
     {
         $saleId = $sale['id'];
         $method = $sale['paymentMethod'];
@@ -398,10 +426,17 @@ final class SyncGuard
         foreach ($items as $itemId => $item) {
             $claimed['sale_items'][$itemId] = true;
             $subtotal += $item['lineTotalCents'];
+            // Only the app mixes retail and wholesale lines in one sale; every line of a lite till's sale is at its price.
+            if (($item['priceType'] ?? null) !== null && $item['priceType'] !== $sale['saleType']) {
+                self::fail("Sale {$sale['saleNumber']}: {$item['itemName']} is at the {$item['priceType']} price in a {$sale['saleType']} sale - every line of a lite till's sale is at the sale's price.");
+            }
             if ($item['productId'] !== null) {
                 $product = $stored('products', $item['productId']);
                 if ($product === null || ($product['deletedAt'] ?? null) !== null) {
                     self::fail("Sale {$sale['saleNumber']}: a line is for a product that is not in this shop.");
+                }
+                if ($chemistOn && ($product['prescriptionOnly'] ?? null) === true) {
+                    self::fail("Sale {$sale['saleNumber']}: {$item['itemName']} is a prescription-only medicine - sell it on the main till, which records the prescription.");
                 }
                 $sold[$item['productId']] = ($sold[$item['productId']] ?? 0) + $item['quantity'];
             }
@@ -519,6 +554,10 @@ final class SyncGuard
         if ($i['lineTotalCents'] !== $i['unitPriceCents'] * $i['quantity']) {
             self::fail("$label: the line total is not price times quantity.");
         }
+        // A refund line gives back at the sale line's own price and records no price type (the app's refunds neither).
+        if (($i['priceType'] ?? null) !== null) {
+            self::fail("$label: a refund line records no price type.");
+        }
     }
 
     private static function checkRefundPayment(array $p, string $label): void
@@ -605,6 +644,10 @@ final class SyncGuard
             $from = $originalLines[$of] ?? null;
             if ($from === null) {
                 self::fail("Refund $number: a line refunds something that is not a line of the sale.");
+            }
+            if (($from['packUnits'] ?? null) !== null) {
+                // The stock that goes back is packs x units, which only the main till works out.
+                self::fail("Refund $number: {$from['itemName']} was sold by the pack - refund it on the main till.");
             }
             if (isset($seen[$of])) {
                 self::fail("Refund $number: a line of the sale is refunded twice.");

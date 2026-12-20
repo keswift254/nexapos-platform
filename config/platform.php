@@ -18,6 +18,18 @@ $config = [
     'sync_request_payload_limit_bytes' => (int) (getenv('PLATFORM_SYNC_REQUEST_LIMIT_BYTES') ?: 16777216),
     'sync_history_retention_days' => (int) (getenv('PLATFORM_SYNC_HISTORY_RETENTION_DAYS') ?: 90),
     'join_attempt_retention_days' => (int) (getenv('PLATFORM_JOIN_ATTEMPT_RETENTION_DAYS') ?: 7),
+    // register_device needs no account, and each new device creates a shop: at most this many new ones per network
+    // address, and in all, per hour (a shop setting up its tills does a handful; mobile networks share addresses).
+    'registrations_per_ip_per_hour' => (int) (getenv('PLATFORM_REGISTRATIONS_PER_IP_PER_HOUR') ?: 30),
+    'registrations_per_hour' => (int) (getenv('PLATFORM_REGISTRATIONS_PER_HOUR') ?: 600),
+    // Where the sync server asks what licenses its shops' devices hold (LicenseCheck), and the secret it asks with
+    // (empty: the admin secret, the same value both servers have today).
+    'license_api_url' => getenv('PLATFORM_LICENSE_API_URL') ?: 'https://license.nexapos.cc/index.php',
+    'license_api_secret' => getenv('PLATFORM_LICENSE_API_SECRET') ?: '',
+    'license_check_timeout' => (int) (getenv('PLATFORM_LICENSE_CHECK_TIMEOUT') ?: 15),
+    // A shop's license is checked again when it is older than this (client_status, report_shop_license; and every
+    // night with the maintenance run).
+    'license_check_max_age_hours' => (int) (getenv('PLATFORM_LICENSE_CHECK_MAX_AGE_HOURS') ?: 6),
     'invite_retention_days' => (int) (getenv('PLATFORM_INVITE_RETENTION_DAYS') ?: 30),
     'maintenance_batch_size' => (int) (getenv('PLATFORM_MAINTENANCE_BATCH_SIZE') ?: 1000),
     'maintenance_max_batches' => (int) (getenv('PLATFORM_MAINTENANCE_MAX_BATCHES') ?: 10),
@@ -60,6 +72,14 @@ $config = [
     'intasend_webhook_challenge' => getenv('PLATFORM_INTASEND_WEBHOOK_CHALLENGE') ?: '',
     'intasend_connect_timeout' => (int) (getenv('PLATFORM_INTASEND_CONNECT_TIMEOUT') ?: 25),
     'intasend_timeout' => (int) (getenv('PLATFORM_INTASEND_TIMEOUT') ?: 60),
+    // M-Pesa prompts on a shop's OWN Safaricom Daraja keys (app 2.1.16, Settings > Payment Settings). Safaricom calls
+    // back to this address (with a per-payment token); the answer is only ever trusted from our own STK query.
+    'public_url' => getenv('PLATFORM_PUBLIC_URL') ?: 'https://sync.nexapos.cc/index.php',
+    // Empty: Safaricom's own address for the shop's chosen environment (live or sandbox). Tests point it at a stand-in.
+    'daraja_api_base' => getenv('PLATFORM_DARAJA_API_BASE') ?: '',
+    // The key a shop's Daraja keys are encrypted with (base64 of 32 bytes). Empty: config/daraja_vault.key, which the
+    // server creates the first time a shop saves keys (see DarajaVault). Never commit either.
+    'daraja_vault_key' => getenv('PLATFORM_DARAJA_VAULT_KEY') ?: '',
 ];
 
 $localConfig = __DIR__ . '/platform.local.php';

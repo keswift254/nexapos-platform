@@ -42,11 +42,17 @@ final class ChemistFields
             'chemistFeatures', 'expiryWarningDays',
             'poBox', 'email', 'receiptPaymentType', 'receiptPaymentNumber', 'receiptPaymentAccount',
             'autoPrices', 'costFactor', 'wholesaleFactor',
+            // app 2.1.16: the Shop sections switch
+            'categorySections',
         ],
+        // app 2.1.16, Shop sections: the section a category is in (pharmacy, cosmetics, general) and the one an expense is
+        // for (those, or 'shop' for the whole shop).
+        'categories' => ['section'],
+        'expenses' => ['section'],
     ];
 
     /** Records that are changed after they are made (sale_items and stock_movements never are). */
-    private const CARRIED = ['products', 'sales', 'business_settings'];
+    private const CARRIED = ['products', 'sales', 'business_settings', 'categories', 'expenses'];
 
     /** The fields of [table] that [payload] does not have at all. */
     public static function missing(string $table, array $payload): array
@@ -84,7 +90,10 @@ final class ChemistFields
     }
 
     /** Records that change: the newest version of each (last-write-wins) decides. */
-    private const CHANGING = ['products', 'sales', 'business_settings'];
+    private const CHANGING = ['products', 'sales', 'business_settings', 'categories', 'expenses'];
+
+    /** The switch whose use means a till may have missed a table's fields (business_settings: always answered). */
+    private const SWITCH_OF = ['categories' => 'categorySections', 'expenses' => 'categorySections'];
 
     /** Records read per page of the ones that never change (every sale line of a shop can be many). */
     public const PAGE = 5000;
@@ -103,7 +112,7 @@ final class ChemistFields
         $fields = self::FIELDS[$table] ?? null;
         // The business settings (one record) are always answered: since app 2.1.5 they carry the receipt details too,
         // which a shop has without ever turning Chemist features on.
-        if ($fields === null || ($table !== 'business_settings' && !self::everUsed($pdo, $shopId))) {
+        if ($fields === null || ($table !== 'business_settings' && !self::everUsed($pdo, $shopId, self::SWITCH_OF[$table] ?? 'chemistFeatures'))) {
             return ['records' => [], 'next' => null];
         }
         $extracts = implode(', ', array_map(static fn (string $f, int $i): string => "JSON_EXTRACT(payload, '$.$f') AS f$i", $fields, array_keys($fields)));
@@ -157,11 +166,17 @@ final class ChemistFields
         return ['records' => $records, 'next' => null];
     }
 
-    /** Whether the shop ever had Settings > Chemist features on (no till can have missed anything otherwise). */
-    public static function everUsed(PDO $pdo, int $shopId): bool
+    /**
+     * Whether the shop ever had Settings > Chemist features on - or, with [switch] 'categorySections', Settings > Shop
+     * sections (app 2.1.16) - no till can have missed anything otherwise.
+     */
+    public static function everUsed(PDO $pdo, int $shopId, string $switch = 'chemistFeatures'): bool
     {
+        if (!in_array($switch, ['chemistFeatures', 'categorySections'], true)) {
+            return false;
+        }
         $any = $pdo->prepare("SELECT 1 FROM sync_changes WHERE shop_id = ? AND table_name = 'business_settings'
-            AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.chemistFeatures')) = 'true' LIMIT 1");
+            AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.$switch')) = 'true' LIMIT 1");
         $any->execute([$shopId]);
         return (bool) $any->fetchColumn();
     }

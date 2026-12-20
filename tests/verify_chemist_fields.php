@@ -121,6 +121,26 @@ check(!ChemistFields::needsCarry('sale_items', $item) && !ChemistFields::needsCa
     && ChemistFields::carryForward('sale_items', $item, $item + ['priceType' => 'retail']) === $item,
     'A record that never changes was looked at for carrying.');
 
+// 2.1.16, Shop sections: a category's section, an expense's section and the switch travel the same way.
+$category = ['id' => 'c1', 'localRev' => 3, 'name' => 'Antibiotics'];
+check(sameRevision('categories', $category, $category + ['section' => 'pharmacy']), 'A category re-sent with its section was a clash.');
+check(!sameRevision('categories', $category + ['section' => 'pharmacy'], ['name' => 'Other'] + $category + ['section' => 'pharmacy']),
+    'A category re-sent with another name was accepted as the same.');
+$renamed = ChemistFields::carryForward('categories', ['localRev' => 4, 'name' => 'Antibiotics & antifungals'] + $category,
+    $category + ['section' => 'pharmacy']);
+check(($renamed['section'] ?? null) === 'pharmacy' && $renamed['name'] === 'Antibiotics & antifungals',
+    'Renaming a category on an older till took it out of its section.');
+$expense = ['id' => 'e1', 'localRev' => 2, 'title' => 'Rent', 'amountCents' => 500000];
+check(sameRevision('expenses', $expense, $expense + ['section' => 'cosmetics']), 'An expense re-sent with its section was a clash.');
+$deleted = ChemistFields::carryForward('expenses', ['localRev' => 3, 'deletedAt' => '2026-12-20T10:00:00.000000Z'] + $expense,
+    $expense + ['section' => 'cosmetics']);
+check(($deleted['section'] ?? null) === 'cosmetics', 'Deleting an expense on an older till lost its section.');
+$sectionsOn = ChemistFields::carryForward('business_settings', ['businessName' => 'Afya'] + $settings,
+    $settings + ['categorySections' => true]);
+check(($sectionsOn['categorySections'] ?? null) === true, 'Saving the business details on an older till switched Shop sections off.');
+check(sameRevision('business_settings', $settings, $settings + ['categorySections' => true]),
+    'The business settings re-sent with the Shop sections switch were a clash.');
+
 // ---- 3. the lite till --------------------------------------------------------------------------------------------
 function scenarios(string $file): array
 {

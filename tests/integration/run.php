@@ -1049,7 +1049,28 @@ $knownLines = $chemistKnown('sale_items', $liteOwnerAuth);
 check($knownLines['status'] === 200 && $knownLines['body']['records'] === [['id' => $packLine['id'], 'packName' => 'Strip', 'packUnits' => 10]] && $knownLines['body']['next'] === null,
     'The shop did not tell an updated till its pack lines (and only those): ' . $knownLines['raw']);
 check($chemistKnown('stock_movements', $liteOwnerAuth)['body']['records'] === [], 'Stock without a batch was listed.');
-check($chemistKnown('categories', $liteOwnerAuth)['status'] === 422, 'A table without Chemist fields was asked about.');
+check($chemistKnown('users', $liteOwnerAuth)['status'] === 422, 'A table without Chemist fields was asked about.');
+// 2.1.16, Shop sections: nothing is listed until the shop has switched them on (no till can have missed a section before).
+$sectionCategory = ['id' => '00000000-0000-4000-8000-00000000c5e1', 'createdAt' => $chemistStamp(), 'updatedAt' => $chemistStamp(), 'deletedAt' => null,
+    'syncState' => 'local_only', 'name' => 'Antibiotics', 'isActive' => true, 'section' => 'pharmacy'];
+check($nativePush('categories', $sectionCategory)['status'] === 200, 'Could not record a category with a section.');
+$sectionsBefore = $chemistKnown('categories', $liteOwnerAuth);
+check($sectionsBefore['status'] === 200 && $sectionsBefore['body']['records'] === [], 'Sections were listed before the shop switched them on: ' . $sectionsBefore['raw']);
+// Newer than the older till's save above (same second, the last microsecond), older than the switch-off further down.
+$sectionsStamp = substr($olderSettings['updatedAt'], 0, 20) . '999999Z';
+check($nativePush('business_settings', array_merge($chemistSettings, ['updatedAt' => $sectionsStamp, 'categorySections' => true]))['status'] === 200,
+    'Could not switch Shop sections on.');
+$sectionsKnown = $chemistKnown('categories', $liteOwnerAuth);
+check($sectionsKnown['status'] === 200 && $sectionsKnown['body']['records'] === [['id' => $sectionCategory['id'], 'section' => 'pharmacy']],
+    'The shop did not tell an updated till the category\'s section: ' . $sectionsKnown['raw']);
+// An older till renaming the category keeps it in Pharmacy.
+$renamedCategory = array_merge($sectionCategory, ['updatedAt' => $chemistStamp(5), 'name' => 'Antibiotics & antifungals']);
+unset($renamedCategory['section']);
+check($nativePush('categories', $renamedCategory)['status'] === 200, 'Could not rename the category on an older till.');
+check(($storedPayload('lite-shop-native-owner', $nativeRevision)['section'] ?? null) === 'pharmacy', 'Renaming a category on an older till took it out of its section.');
+$settingsKnown = $chemistKnown('business_settings', $liteOwnerAuth)['body']['records'] ?? [];
+check(($settingsKnown[0]['categorySections'] ?? null) === true, 'The shop did not tell an updated till the Shop sections switch: ' . json_encode($settingsKnown));
+check($chemistKnown('expenses', $liteOwnerAuth)['body']['records'] === [], 'Expenses without a section were listed.');
 check($chemistKnown('products', $liteAuth)['status'] === 403, 'A lite till was given the Chemist fields.');
 check($chemistKnown('products', [])['status'] === 401, 'The Chemist fields were readable with no key.');
 // Expiry dates for the lite till: with Chemist features on, a medicine carries the batch that sells next (the rule itself:

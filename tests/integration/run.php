@@ -158,6 +158,30 @@ $joinedDeviceId = $joinRace[0]['status'] === 200 ? 'join-device-a' : 'join-devic
 $ownerClientId = (int) $pdo->query("SELECT id FROM clients WHERE device_id = 'owner-device'")->fetchColumn();
 $joinedClientId = (int) $pdo->query("SELECT id FROM clients WHERE device_id = '" . $joinedDeviceId . "'")->fetchColumn();
 $joinedStatusBefore = $pdo->query("SELECT status FROM clients WHERE id = $joinedClientId")->fetchColumn();
+$handover = request($baseUrl, 'transfer_primary_device', 'POST', ['client_id' => $joinedClientId], ['Authorization: Bearer ' . $ownerKey]);
+check($handover['status'] === 200, 'The primary could not hand the shop to an active joined device: ' . $handover['raw']);
+check(request($baseUrl, 'list_devices', 'GET', null, ['Authorization: Bearer ' . $ownerKey])['status'] === 403,
+    'The former primary still had device-management access.');
+check(request($baseUrl, 'list_devices', 'GET', null, ['Authorization: Bearer ' . $joinedKey])['status'] === 200,
+    'The new primary could not manage devices.');
+check(request($baseUrl, 'revoke_device', 'POST', ['client_id' => $joinedClientId], ['Authorization: Bearer ' . $ownerKey])['status'] === 403,
+    'The former primary could revoke the new primary.');
+check(request($baseUrl, 'transfer_primary_device', 'POST', ['client_id' => $ownerClientId], ['Authorization: Bearer ' . $ownerKey])['status'] === 403,
+    'The former primary could hand over the shop again.');
+check(request($baseUrl, 'transfer_primary_device', 'POST', ['client_id' => $ownerClientId], ['Authorization: Bearer ' . $joinedKey])['status'] === 200,
+    'The new primary could not hand the shop back.');
+check((int) $pdo->query("SELECT COUNT(*) FROM clients WHERE shop_id = (SELECT shop_id FROM clients WHERE id = $ownerClientId) AND is_owner = 1")->fetchColumn() === 1,
+    'Handover left the shop with more or fewer than one primary device.');
+$blockedUser = [
+    'id' => 'blocked-user', 'createdByDeviceId' => $joinedDeviceId,
+    'localRev' => 90001, 'updatedAt' => gmdate('Y-m-d\TH:i:s') . 'Z',
+];
+$blockedUserPush = request($baseUrl, 'push_changes', 'POST', ['changes' => [[
+    'table_name' => 'users', 'row_id' => $blockedUser['id'],
+    'local_rev' => $blockedUser['localRev'], 'updated_at' => $blockedUser['updatedAt'],
+    'payload' => $blockedUser,
+]]], ['Authorization: Bearer ' . $joinedKey]);
+check($blockedUserPush['status'] === 422, 'A joined device changed users without primary permission.');
 $devicesBefore = request($baseUrl, 'list_devices', 'GET', null, ['Authorization: Bearer ' . $ownerKey]);
 check($devicesBefore['status'] === 200 && count($devicesBefore['body']['devices'] ?? []) === 2,
     'The owner must see the primary device and joined peer.');

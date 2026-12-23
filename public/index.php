@@ -2278,22 +2278,32 @@ if ($action === 'push_changes' && $method === 'POST') {
             }
             // A finished sale's money and lines are historical records. A
             // refund is a separate sale, so no till needs to rewrite these.
+            // The same record sent again (a till renumbering its changes)
+            // still passes: only a different value is refused. A field the
+            // stored copy does not have at all came from an older app that
+            // did not know it, and is not compared.
+            $changedField = static function (array $old, array $new, array $fields): ?string {
+                foreach ($fields as $field) {
+                    if (array_key_exists($field, $old) && $old[$field] !== ($new[$field] ?? null)) {
+                        return $field;
+                    }
+                }
+                return null;
+            };
             if ($tableName === 'sales') {
                 $latestProtectedRow->execute([$client['shop_id'], 'sales', $rowId]);
                 $oldJson = $latestProtectedRow->fetchColumn();
                 $old = is_string($oldJson) ? json_decode($oldJson, true) : null;
-                if (is_array($old) && ($old['status'] ?? '') === 'paid') {
-                    foreach (['saleNumber', 'userId', 'saleType', 'paymentMethod', 'subtotalCents', 'discountCents', 'totalCents', 'cashReceivedCents', 'status'] as $field) {
-                        if (($old[$field] ?? null) !== ($payload[$field] ?? null)) {
-                            throw new \RuntimeException('A paid sale cannot have its payment or totals changed. Record a refund instead.');
-                        }
-                    }
+                if (is_array($old) && ($old['status'] ?? '') === 'paid'
+                    && $changedField($old, $payload, ['saleNumber', 'userId', 'saleType', 'paymentMethod', 'subtotalCents',
+                        'discountCents', 'totalCents', 'cashReceivedCents', 'status', 'refundOfSaleId', 'deletedAt']) !== null) {
+                    throw new \RuntimeException('A paid sale cannot have its payment or totals changed. Record a refund instead.');
                 }
             }
             if (in_array($tableName, ['sale_items', 'payment_records'], true)) {
                 // New lines can legitimately arrive in the next sync batch
                 // after the sale header. Only an edit to an existing line is
-                // rejected here; validating complete sale totals is a
+                // checked here; validating complete sale totals is a
                 // separate server-side checkout task.
                 $latestProtectedRow->execute([$client['shop_id'], $tableName, $rowId]);
                 $oldLineJson = $latestProtectedRow->fetchColumn();
@@ -2305,21 +2315,23 @@ if ($action === 'push_changes' && $method === 'POST') {
                     $sale = is_string($saleJson) ? json_decode($saleJson, true) : null;
                     if (is_array($sale) && ($sale['status'] ?? '') === 'paid') {
                         if ($tableName === 'sale_items') {
-                            throw new \RuntimeException('A paid sale cannot have its items changed. Record a refund instead.');
-                        }
-                        // Online payments legitimately finish after the sale
-                        // header has moved to paid. Keep their amount and
-                        // method fixed while allowing initiated -> paid and
-                        // the payment reference to arrive later.
-                        foreach (['saleId', 'method', 'amountCents'] as $field) {
-                            if (($oldLine[$field] ?? null) !== ($payload[$field] ?? null)) {
+                            if ($changedField($oldLine, $payload, ['saleId', 'productId', 'quantity', 'unitPriceCents', 'costPriceCents',
+                                'lineTotalCents', 'refundOfItemId', 'packUnits', 'priceType', 'deletedAt']) !== null) {
+                                throw new \RuntimeException('A paid sale cannot have its items changed. Record a refund instead.');
+                            }
+                        } else {
+                            // Online payments legitimately finish after the sale
+                            // header has moved to paid. Keep their amount and
+                            // method fixed while allowing initiated -> paid and
+                            // the payment reference to arrive later.
+                            if ($changedField($oldLine, $payload, ['saleId', 'method', 'amountCents', 'deletedAt']) !== null) {
                                 throw new \RuntimeException('A paid sale cannot have its payment amount or method changed.');
                             }
-                        }
-                        $oldStatus = (string) ($oldLine['status'] ?? '');
-                        $newStatus = (string) ($payload['status'] ?? '');
-                        if ($newStatus !== $oldStatus && !($oldStatus === 'initiated' && in_array($newStatus, ['paid', 'failed'], true))) {
-                            throw new \RuntimeException('A paid sale cannot have its payment status changed this way.');
+                            $oldStatus = (string) ($oldLine['status'] ?? '');
+                            $newStatus = (string) ($payload['status'] ?? '');
+                            if ($newStatus !== $oldStatus && !($oldStatus === 'initiated' && in_array($newStatus, ['paid', 'failed'], true))) {
+                                throw new \RuntimeException('A paid sale cannot have its payment status changed this way.');
+                            }
                         }
                     }
                 }

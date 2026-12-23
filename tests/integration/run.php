@@ -158,6 +158,77 @@ $joinedDeviceId = $joinRace[0]['status'] === 200 ? 'join-device-a' : 'join-devic
 $ownerClientId = (int) $pdo->query("SELECT id FROM clients WHERE device_id = 'owner-device'")->fetchColumn();
 $joinedClientId = (int) $pdo->query("SELECT id FROM clients WHERE device_id = '" . $joinedDeviceId . "'")->fetchColumn();
 $joinedStatusBefore = $pdo->query("SELECT status FROM clients WHERE id = $joinedClientId")->fetchColumn();
+$handover = request($baseUrl, 'transfer_primary_device', 'POST', ['client_id' => $joinedClientId], ['Authorization: Bearer ' . $ownerKey]);
+check($handover['status'] === 200, 'The primary could not hand the shop to an active joined device: ' . $handover['raw']);
+check(request($baseUrl, 'list_devices', 'GET', null, ['Authorization: Bearer ' . $ownerKey])['status'] === 403,
+    'The former primary still had device-management access.');
+check(request($baseUrl, 'list_devices', 'GET', null, ['Authorization: Bearer ' . $joinedKey])['status'] === 200,
+    'The new primary could not manage devices.');
+check(request($baseUrl, 'revoke_device', 'POST', ['client_id' => $joinedClientId], ['Authorization: Bearer ' . $ownerKey])['status'] === 403,
+    'The former primary could revoke the new primary.');
+check(request($baseUrl, 'transfer_primary_device', 'POST', ['client_id' => $ownerClientId], ['Authorization: Bearer ' . $ownerKey])['status'] === 403,
+    'The former primary could hand over the shop again.');
+check(request($baseUrl, 'transfer_primary_device', 'POST', ['client_id' => $ownerClientId], ['Authorization: Bearer ' . $joinedKey])['status'] === 200,
+    'The new primary could not hand the shop back.');
+check((int) $pdo->query("SELECT COUNT(*) FROM clients WHERE shop_id = (SELECT shop_id FROM clients WHERE id = $ownerClientId) AND is_owner = 1")->fetchColumn() === 1,
+    'Handover left the shop with more or fewer than one primary device.');
+$blockedUser = [
+    'id' => 'blocked-user', 'createdByDeviceId' => $joinedDeviceId,
+    'localRev' => 90001, 'updatedAt' => gmdate('Y-m-d\TH:i:s') . 'Z',
+];
+$blockedUserPush = request($baseUrl, 'push_changes', 'POST', ['changes' => [[
+    'table_name' => 'users', 'row_id' => $blockedUser['id'],
+    'local_rev' => $blockedUser['localRev'], 'updated_at' => $blockedUser['updatedAt'],
+    'payload' => $blockedUser,
+]]], ['Authorization: Bearer ' . $joinedKey]);
+check($blockedUserPush['status'] === 422, 'A joined device changed users without primary permission.');
+$primaryUser = ['id' => 'primary-user', 'createdByDeviceId' => 'owner-device', 'localRev' => 90001, 'updatedAt' => gmdate('Y-m-d\TH:i:s') . 'Z'];
+check(request($baseUrl, 'push_changes', 'POST', ['changes' => [[
+    'table_name' => 'users', 'row_id' => $primaryUser['id'], 'local_rev' => 90001, 'updated_at' => $primaryUser['updatedAt'], 'payload' => $primaryUser,
+]]], ['Authorization: Bearer ' . $ownerKey])['status'] === 200, 'The primary device could not change users.');
+// A paid sale's money, lines and payments stay as recorded; the same record sent again (renumbered) still goes up.
+$paidRevision = 90100;
+$joinedPush = static function (string $table, array $payload) use ($baseUrl, $joinedKey, $joinedDeviceId, &$paidRevision): array {
+    $payload['createdByDeviceId'] = $joinedDeviceId;
+    $payload['localRev'] = ++$paidRevision;
+    $payload['updatedAt'] ??= gmdate('Y-m-d\TH:i:s') . 'Z';
+    return request($baseUrl, 'push_changes', 'POST', ['changes' => [[
+        'table_name' => $table, 'row_id' => $payload['id'], 'local_rev' => $payload['localRev'],
+        'updated_at' => $payload['updatedAt'], 'payload' => $payload,
+    ]]], ['Authorization: Bearer ' . $joinedKey]);
+};
+$paidStamp = gmdate('Y-m-d\TH:i:s') . 'Z';
+$paidSale = ['id' => 'paid-sale-1', 'updatedAt' => $paidStamp, 'deletedAt' => null, 'saleNumber' => 'S-1', 'userId' => 'u1', 'saleType' => 'retail',
+    'paymentMethod' => 'paystack', 'subtotalCents' => 5000, 'discountCents' => 0, 'totalCents' => 5000, 'cashReceivedCents' => null,
+    'status' => 'paid', 'refundOfSaleId' => null];
+$paidLine = ['id' => 'paid-line-1', 'updatedAt' => $paidStamp, 'deletedAt' => null, 'saleId' => 'paid-sale-1', 'productId' => 'p1', 'itemName' => 'Widget',
+    'quantity' => 2, 'unitPriceCents' => 2500, 'costPriceCents' => 1000, 'lineTotalCents' => 5000];
+$paidPayment = ['id' => 'paid-pay-1', 'updatedAt' => $paidStamp, 'deletedAt' => null, 'saleId' => 'paid-sale-1', 'method' => 'paystack',
+    'amountCents' => 5000, 'referenceNote' => null, 'status' => 'initiated'];
+check($joinedPush('sales', $paidSale)['status'] === 200 && $joinedPush('sale_items', $paidLine)['status'] === 200
+    && $joinedPush('payment_records', $paidPayment)['status'] === 200, 'A joined device could not record a paid sale.');
+check($joinedPush('sales', $paidSale)['status'] === 200, 'A paid sale sent again unchanged (renumbered) was refused.');
+check($joinedPush('sale_items', $paidLine)['status'] === 200, 'A paid sale line sent again unchanged (renumbered) was refused.');
+check($joinedPush('sale_items', array_merge($paidLine, ['itemName' => 'Widget (renamed)']))['status'] === 200, 'A paid sale line was refused for a change that is not money.');
+check($joinedPush('payment_records', array_merge($paidPayment, ['status' => 'paid', 'referenceNote' => 'daraja-receipt:ABC123']))['status'] === 200,
+    'An online payment could not finish after its sale was paid.');
+foreach ([
+    ['sales', array_merge($paidSale, ['totalCents' => 1])],
+    ['sales', array_merge($paidSale, ['deletedAt' => $paidStamp])],
+    ['sales', array_merge($paidSale, ['status' => 'cancelled'])],
+    ['sale_items', array_merge($paidLine, ['quantity' => 1])],
+    ['sale_items', array_merge($paidLine, ['deletedAt' => $paidStamp])],
+    ['payment_records', array_merge($paidPayment, ['status' => 'paid', 'amountCents' => 1])],
+    ['payment_records', array_merge($paidPayment, ['status' => 'failed'])],
+    ['payment_records', array_merge($paidPayment, ['status' => 'paid', 'deletedAt' => $paidStamp])],
+] as [$table, $changed]) {
+    check($joinedPush($table, $changed)['status'] === 422, "A paid sale's $table record was changed: " . json_encode($changed));
+}
+// A sale recorded by an app that did not send a field yet may have it filled in by a newer app.
+$oldAppSale = array_diff_key(array_merge($paidSale, ['id' => 'paid-sale-old-app']), ['saleType' => true, 'refundOfSaleId' => true]);
+check($joinedPush('sales', $oldAppSale)['status'] === 200
+    && $joinedPush('sales', array_merge($oldAppSale, ['saleType' => 'retail', 'refundOfSaleId' => null]))['status'] === 200,
+    'A paid sale from an older app could not be sent again by a newer one.');
 $devicesBefore = request($baseUrl, 'list_devices', 'GET', null, ['Authorization: Bearer ' . $ownerKey]);
 check($devicesBefore['status'] === 200 && count($devicesBefore['body']['devices'] ?? []) === 2,
     'The owner must see the primary device and joined peer.');

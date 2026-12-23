@@ -2006,9 +2006,66 @@ if ($action === 'list_devices' && $method === 'GET') {
     }
     // Disabled clients remain in the database for audit/foreign-key history,
     // but are no longer members the owner can act on in this screen.
-    $stmt = $pdo->prepare("SELECT id, device_label, is_owner, status, created_at, last_seen_at FROM clients WHERE shop_id = ? AND status != 'disabled' ORDER BY id");
+    $stmt = $pdo->prepare("SELECT id, device_label, is_owner, channel, status, created_at, last_seen_at FROM clients WHERE shop_id = ? AND status != 'disabled' ORDER BY id");
     $stmt->execute([$client['shop_id']]);
     jsonResponse(['success' => true, 'devices' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+}
+
+/**
+ * The current primary hands management of this shop to an already joined
+ * native device. Shop records stay in the same shop and continue to sync;
+ * no device keys or local database files are copied. Locking the shop row
+ * serializes competing handovers, and the owner check is repeated inside
+ * the transaction so a former owner cannot hand it over again.
+ */
+if ($action === 'transfer_primary_device' && $method === 'POST') {
+    $client = Auth::requireClient($pdo);
+    if (!(bool) $client['is_owner'] || $client['channel'] !== 'native') {
+        jsonResponse(['success' => false, 'message' => 'Only the current primary device can transfer this shop.'], 403);
+    }
+    $targetId = (int) (requestBody()['client_id'] ?? 0);
+    if ($targetId <= 0 || $targetId === (int) $client['id']) {
+        jsonResponse(['success' => false, 'message' => 'Choose another device in this shop.'], 422);
+    }
+    $pdo->beginTransaction();
+    try {
+        $lock = $pdo->prepare('SELECT id FROM shops WHERE id = ? FOR UPDATE');
+        $lock->execute([$client['shop_id']]);
+        $countPrimary = $pdo->prepare('SELECT COUNT(*) FROM clients WHERE shop_id = ? AND is_owner = 1');
+        $countPrimary->execute([$client['shop_id']]);
+        if ((int) $countPrimary->fetchColumn() !== 1) {
+            $pdo->rollBack();
+            jsonResponse(['success' => false, 'message' => 'This shop needs one clear primary device before transfer. Contact support.'], 409);
+        }
+        $members = $pdo->prepare('SELECT id, is_owner, status, channel FROM clients WHERE shop_id = ? AND id IN (?, ?) FOR UPDATE');
+        $members->execute([$client['shop_id'], $client['id'], $targetId]);
+        $byId = [];
+        foreach ($members->fetchAll(PDO::FETCH_ASSOC) as $member) {
+            $byId[(int) $member['id']] = $member;
+        }
+        $source = $byId[(int) $client['id']] ?? null;
+        $target = $byId[$targetId] ?? null;
+        if (!$source || (int) $source['is_owner'] !== 1 || $source['status'] === 'disabled') {
+            $pdo->rollBack();
+            jsonResponse(['success' => false, 'message' => 'This device is no longer the primary device. Refresh the list.'], 409);
+        }
+        if (!$target || $target['status'] === 'disabled' || $target['channel'] !== 'native' || (int) $target['is_owner'] !== 0) {
+            $pdo->rollBack();
+            jsonResponse(['success' => false, 'message' => 'Choose an active installed device in this shop.'], 422);
+        }
+        $demote = $pdo->prepare('UPDATE clients SET is_owner = 0 WHERE id = ? AND shop_id = ? AND is_owner = 1');
+        $demote->execute([$client['id'], $client['shop_id']]);
+        $promote = $pdo->prepare("UPDATE clients SET is_owner = 1 WHERE id = ? AND shop_id = ? AND status != 'disabled' AND channel = 'native' AND is_owner = 0");
+        $promote->execute([$targetId, $client['shop_id']]);
+        if ($demote->rowCount() !== 1 || $promote->rowCount() !== 1) {
+            throw new \RuntimeException('Could not complete primary device transfer.');
+        }
+        $pdo->commit();
+    } catch (\Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+    jsonResponse(['success' => true]);
 }
 
 /**
@@ -2075,6 +2132,7 @@ if ($action === 'push_changes' && $method === 'POST') {
         WHERE shop_id = ? AND device_id = ? AND channel = \'native\' AND status != \'disabled\'
         LIMIT 1
     ');
+    $latestProtectedRow = $pdo->prepare('SELECT payload FROM sync_changes WHERE shop_id = ? AND table_name = ? AND row_id = ? ORDER BY id DESC LIMIT 1');
     $previousRevision = $pdo->prepare('
         SELECT payload FROM sync_changes
         WHERE shop_id = ? AND table_name = ? AND row_id = ?
@@ -2209,6 +2267,74 @@ if ($action === 'push_changes' && $method === 'POST') {
                     throw new RevisionClash($sourceDeviceId, $localRev, (int) $highest->fetchColumn());
                 }
                 continue;
+            }
+            // A joined device may sell and adjust stock, but it must not
+            // change shop administrators or roles.
+            // The current primary is checked from the database, rather than
+            // trusting a role name supplied in the record body.
+            if (in_array($tableName, ['users', 'roles'], true)
+                && !(bool) $client['is_owner']) {
+                throw new \RuntimeException('Only the primary device may change users or roles.');
+            }
+            // A finished sale's money and lines are historical records. A
+            // refund is a separate sale, so no till needs to rewrite these.
+            // The same record sent again (a till renumbering its changes)
+            // still passes: only a different value is refused. A field the
+            // stored copy does not have at all came from an older app that
+            // did not know it, and is not compared.
+            $changedField = static function (array $old, array $new, array $fields): ?string {
+                foreach ($fields as $field) {
+                    if (array_key_exists($field, $old) && $old[$field] !== ($new[$field] ?? null)) {
+                        return $field;
+                    }
+                }
+                return null;
+            };
+            if ($tableName === 'sales') {
+                $latestProtectedRow->execute([$client['shop_id'], 'sales', $rowId]);
+                $oldJson = $latestProtectedRow->fetchColumn();
+                $old = is_string($oldJson) ? json_decode($oldJson, true) : null;
+                if (is_array($old) && ($old['status'] ?? '') === 'paid'
+                    && $changedField($old, $payload, ['saleNumber', 'userId', 'saleType', 'paymentMethod', 'subtotalCents',
+                        'discountCents', 'totalCents', 'cashReceivedCents', 'status', 'refundOfSaleId', 'deletedAt']) !== null) {
+                    throw new \RuntimeException('A paid sale cannot have its payment or totals changed. Record a refund instead.');
+                }
+            }
+            if (in_array($tableName, ['sale_items', 'payment_records'], true)) {
+                // New lines can legitimately arrive in the next sync batch
+                // after the sale header. Only an edit to an existing line is
+                // checked here; validating complete sale totals is a
+                // separate server-side checkout task.
+                $latestProtectedRow->execute([$client['shop_id'], $tableName, $rowId]);
+                $oldLineJson = $latestProtectedRow->fetchColumn();
+                $oldLine = is_string($oldLineJson) ? json_decode($oldLineJson, true) : null;
+                $saleId = is_array($oldLine) ? (string) ($oldLine['saleId'] ?? '') : '';
+                if ($saleId !== '') {
+                    $latestProtectedRow->execute([$client['shop_id'], 'sales', $saleId]);
+                    $saleJson = $latestProtectedRow->fetchColumn();
+                    $sale = is_string($saleJson) ? json_decode($saleJson, true) : null;
+                    if (is_array($sale) && ($sale['status'] ?? '') === 'paid') {
+                        if ($tableName === 'sale_items') {
+                            if ($changedField($oldLine, $payload, ['saleId', 'productId', 'quantity', 'unitPriceCents', 'costPriceCents',
+                                'lineTotalCents', 'refundOfItemId', 'packUnits', 'priceType', 'deletedAt']) !== null) {
+                                throw new \RuntimeException('A paid sale cannot have its items changed. Record a refund instead.');
+                            }
+                        } else {
+                            // Online payments legitimately finish after the sale
+                            // header has moved to paid. Keep their amount and
+                            // method fixed while allowing initiated -> paid and
+                            // the payment reference to arrive later.
+                            if ($changedField($oldLine, $payload, ['saleId', 'method', 'amountCents', 'deletedAt']) !== null) {
+                                throw new \RuntimeException('A paid sale cannot have its payment amount or method changed.');
+                            }
+                            $oldStatus = (string) ($oldLine['status'] ?? '');
+                            $newStatus = (string) ($payload['status'] ?? '');
+                            if ($newStatus !== $oldStatus && !($oldStatus === 'initiated' && in_array($newStatus, ['paid', 'failed'], true))) {
+                                throw new \RuntimeException('A paid sale cannot have its payment status changed this way.');
+                            }
+                        }
+                    }
+                }
             }
             if (ChemistFields::needsCarry($tableName, $payload)) {
                 // From a till running an app older than 1.0.100: keep the Chemist features fields it does not know.

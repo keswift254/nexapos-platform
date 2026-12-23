@@ -2304,7 +2304,23 @@ if ($action === 'push_changes' && $method === 'POST') {
                     $saleJson = $latestProtectedRow->fetchColumn();
                     $sale = is_string($saleJson) ? json_decode($saleJson, true) : null;
                     if (is_array($sale) && ($sale['status'] ?? '') === 'paid') {
-                        throw new \RuntimeException('A paid sale cannot have its items or payment records changed. Record a refund instead.');
+                        if ($tableName === 'sale_items') {
+                            throw new \RuntimeException('A paid sale cannot have its items changed. Record a refund instead.');
+                        }
+                        // Online payments legitimately finish after the sale
+                        // header has moved to paid. Keep their amount and
+                        // method fixed while allowing initiated -> paid and
+                        // the payment reference to arrive later.
+                        foreach (['saleId', 'method', 'amountCents'] as $field) {
+                            if (($oldLine[$field] ?? null) !== ($payload[$field] ?? null)) {
+                                throw new \RuntimeException('A paid sale cannot have its payment amount or method changed.');
+                            }
+                        }
+                        $oldStatus = (string) ($oldLine['status'] ?? '');
+                        $newStatus = (string) ($payload['status'] ?? '');
+                        if ($newStatus !== $oldStatus && !($oldStatus === 'initiated' && in_array($newStatus, ['paid', 'failed'], true))) {
+                            throw new \RuntimeException('A paid sale cannot have its payment status changed this way.');
+                        }
                     }
                 }
             }

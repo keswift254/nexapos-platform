@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS clients (
     -- casual/accidental exposure, not a determined attacker willing to
     -- rebuild the web client - an accepted, deliberate trade-off, see
     -- the browser-POS plan.
-    channel ENUM('native', 'browser', 'lite') NOT NULL DEFAULT 'native',
+    channel ENUM('native', 'browser', 'lite', 'dashboard') NOT NULL DEFAULT 'native',
     shop_id INT NOT NULL,
     -- Client-scoped, unlike settlement above: only means "still within
     -- its 10-min re-registration grace window" or "admin-disabled" - not
@@ -466,4 +466,74 @@ CREATE TABLE IF NOT EXISTS daraja_payments (
     UNIQUE INDEX uq_daraja_payments_reference (shop_id, reference),
     INDEX idx_daraja_payments_client (client_id, created_at),
     INDEX idx_daraja_payments_token (callback_token_hash)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- The owner dashboard (see sql/migrations/20261224_001_owner_dashboard.sql).
+-- One dashboard account: an email address (checked with an emailed code when the account is made) and a password.
+-- failed_sign_ins / locked_until: too many wrong passwords lock the account for a while.
+CREATE TABLE IF NOT EXISTS dashboard_accounts (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    email VARCHAR(190) NOT NULL,
+    name VARCHAR(120) NOT NULL DEFAULT '',
+    password_hash VARCHAR(255) NOT NULL,
+    failed_sign_ins INT NOT NULL DEFAULT 0,
+    locked_until DATETIME NULL,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    UNIQUE INDEX uq_dashboard_accounts_email (email)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- A signed-in browser. Only the sha256 of the token is kept (the token itself is 256 random bits).
+CREATE TABLE IF NOT EXISTS dashboard_sessions (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    account_id INT NOT NULL,
+    token_hash CHAR(64) NOT NULL,
+    created_at DATETIME NOT NULL,
+    last_used_at DATETIME NOT NULL,
+    expires_at DATETIME NOT NULL,
+    UNIQUE INDEX uq_dashboard_sessions_token (token_hash),
+    INDEX idx_dashboard_sessions_account (account_id),
+    INDEX idx_dashboard_sessions_expires (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- An emailed 6-digit code: 'signup' (checks the address before the account is made; the name and password chosen wait
+-- here, the password already hashed) or 'reset' (a forgotten password). Only the code's hash is kept; a few wrong tries
+-- use it up.
+CREATE TABLE IF NOT EXISTS dashboard_codes (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    email VARCHAR(190) NOT NULL,
+    purpose VARCHAR(10) NOT NULL,
+    code_hash CHAR(64) NOT NULL,
+    pending_name VARCHAR(120) NULL,
+    pending_password_hash VARCHAR(255) NULL,
+    attempts INT NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    expires_at DATETIME NOT NULL,
+    used_at DATETIME NULL,
+    INDEX idx_dashboard_codes_email (email, purpose, created_at),
+    INDEX idx_dashboard_codes_expires (expires_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Rate limits: wrong passwords, codes sent and wrong codes, wrong invite codes - by network address and by email.
+CREATE TABLE IF NOT EXISTS dashboard_attempts (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    kind VARCHAR(12) NOT NULL,
+    ip_address VARCHAR(45) NOT NULL,
+    email VARCHAR(190) NULL,
+    attempted_at DATETIME NOT NULL,
+    INDEX idx_dashboard_attempts_ip (kind, ip_address, attempted_at),
+    INDEX idx_dashboard_attempts_email (kind, email, attempted_at),
+    INDEX idx_dashboard_attempts_at (attempted_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- A shop linked to an account: client_id is the shop's 'dashboard' member made for this link. Revoking that member in
+-- the app (or unlinking here, which revokes it) ends the link.
+CREATE TABLE IF NOT EXISTS dashboard_links (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    account_id INT NOT NULL,
+    shop_id INT NOT NULL,
+    client_id INT NOT NULL,
+    created_at DATETIME NOT NULL,
+    UNIQUE INDEX uq_dashboard_links_shop (account_id, shop_id),
+    UNIQUE INDEX uq_dashboard_links_client (client_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

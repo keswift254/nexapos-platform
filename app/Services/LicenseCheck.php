@@ -86,7 +86,8 @@ final class LicenseCheck
      */
     public function refresh(?array $shopIds = null, ?int $timeoutSeconds = null): array
     {
-        $where = $shopIds === null ? '' : ' WHERE shop_id IN (' . (implode(',', array_map('intval', $shopIds)) ?: '0') . ')';
+        // An owner dashboard link is not a device and never holds a license: the license server is not asked about it.
+        $where = " WHERE channel <> 'dashboard'" . ($shopIds === null ? '' : ' AND shop_id IN (' . (implode(',', array_map('intval', $shopIds)) ?: '0') . ')');
         $clients = $this->pdo->query('SELECT shop_id, device_id, device_label, status, is_owner FROM clients' . $where . ' ORDER BY shop_id, id')
             ->fetchAll(PDO::FETCH_ASSOC);
         $byShop = [];
@@ -300,7 +301,7 @@ final class LicenseCheck
                     s.license_verified_state, s.license_verified_until, s.license_verified_device, s.license_verified_detail,
                     s.license_verified_at, s.license_problem_since, s.license_check_error,
                     SUM(c.status <> 'disabled') AS active_devices, COUNT(c.id) AS all_devices, MAX(c.last_seen_at) AS last_seen_at
-             FROM shops s JOIN clients c ON c.shop_id = s.id
+             FROM shops s JOIN clients c ON c.shop_id = s.id AND c.channel <> 'dashboard'
              GROUP BY s.id ORDER BY s.id"
         )->fetchAll(PDO::FETCH_ASSOC);
         $now = time();

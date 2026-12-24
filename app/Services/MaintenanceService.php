@@ -43,6 +43,10 @@ final class MaintenanceService
                 $batchSize,
                 $maxBatches
             ),
+            // The owner dashboard: ended sessions, old codes and the rate-limit counters (OwnerDashboard).
+            'dashboard_sessions' => $this->deleteOlderThan('dashboard_sessions', 'expires_at', 0, $batchSize, $maxBatches),
+            'dashboard_codes' => $this->deleteOlderThan('dashboard_codes', 'expires_at', 1, $batchSize, $maxBatches),
+            'dashboard_attempts' => $this->deleteOlderThan('dashboard_attempts', 'attempted_at', 7, $batchSize, $maxBatches),
         ];
     }
 

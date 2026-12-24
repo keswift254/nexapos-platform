@@ -69,40 +69,12 @@ final class LiteCatalog
             $byTable[explode('/', $key, 2)[0]][] = $payload;
         }
 
-        // Stock: the sum of every stock movement of the product.
-        $stock = [];
-        $sums = $pdo->prepare(
-            "SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.productId')) AS product_id,
-                    SUM(CAST(JSON_EXTRACT(payload, '$.quantity') AS SIGNED)) AS quantity
-             FROM sync_changes
-             WHERE shop_id = ? AND id <= ? AND table_name = 'stock_movements'
-               AND (JSON_EXTRACT(payload, '$.deletedAt') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.deletedAt')) = 'NULL')
-             GROUP BY product_id"
-        );
-        $sums->execute([$shopId, $cursor]);
-        foreach ($sums->fetchAll(PDO::FETCH_ASSOC) as $sum) {
-            $stock[(string) $sum['product_id']] = (int) $sum['quantity'];
-        }
+        $stock = self::stockByProduct($pdo, $shopId, $cursor);
 
         $business = null;
         $chemistOn = false;
         foreach ($byTable['business_settings'] as $b) {
-            $business = [
-                'businessName' => (string) ($b['businessName'] ?? ''),
-                'address' => isset($b['address']) ? (string) $b['address'] : null,
-                'phone' => isset($b['phone']) ? (string) $b['phone'] : null,
-                'receiptFooter' => isset($b['receiptFooter']) ? (string) $b['receiptFooter'] : null,
-                'currency' => (string) ($b['currency'] ?? 'KES'),
-                'paperWidthMm' => (int) ($b['paperWidthMm'] ?? 58),
-                // app 2.1.5's receipt details, so the lite till prints the same receipt (null = not set; '' is a
-                // detail that was taken away, so also none)
-                'poBox' => self::detail($b, 'poBox'),
-                'email' => self::detail($b, 'email'),
-                'receiptPaymentType' => in_array($b['receiptPaymentType'] ?? null, ['paybill', 'buy_goods', 'pochi'], true)
-                    ? $b['receiptPaymentType'] : null,
-                'receiptPaymentNumber' => self::detail($b, 'receiptPaymentNumber'),
-                'receiptPaymentAccount' => self::detail($b, 'receiptPaymentAccount'),
-            ];
+            $business = self::businessDetails($b);
             $chemistOn = ($b['chemistFeatures'] ?? null) === true;
         }
 
@@ -168,6 +140,30 @@ final class LiteCatalog
             'users' => $users,
             'roles' => $roles,
         ];
+    }
+
+    /**
+     * Each product's stock: the sum of every stock movement of the product (product id => quantity), up to [$cursor].
+     * Public for the owner dashboard's stock list (DashboardReport).
+     *
+     * @return array<string,int>
+     */
+    public static function stockByProduct(PDO $pdo, int $shopId, int $cursor): array
+    {
+        $stock = [];
+        $sums = $pdo->prepare(
+            "SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.productId')) AS product_id,
+                    SUM(CAST(JSON_EXTRACT(payload, '$.quantity') AS SIGNED)) AS quantity
+             FROM sync_changes
+             WHERE shop_id = ? AND id <= ? AND table_name = 'stock_movements'
+               AND (JSON_EXTRACT(payload, '$.deletedAt') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.deletedAt')) = 'NULL')
+             GROUP BY product_id"
+        );
+        $sums->execute([$shopId, $cursor]);
+        foreach ($sums->fetchAll(PDO::FETCH_ASSOC) as $sum) {
+            $stock[(string) $sum['product_id']] = (int) $sum['quantity'];
+        }
+        return $stock;
     }
 
     /**
@@ -305,6 +301,32 @@ final class LiteCatalog
     public static function shelfExpiries(array $movements, array $stock): array
     {
         return array_map(static fn (array $onShelf): ?array => self::nextToSell($onShelf), self::shelfBatches($movements, $stock));
+    }
+
+    /**
+     * The shop's details a receipt shows, from its business_settings record (the owner dashboard's receipts use it too).
+     *
+     * @param array<string,mixed> $b
+     * @return array<string,mixed>
+     */
+    public static function businessDetails(array $b): array
+    {
+        return [
+            'businessName' => (string) ($b['businessName'] ?? ''),
+            'address' => isset($b['address']) ? (string) $b['address'] : null,
+            'phone' => isset($b['phone']) ? (string) $b['phone'] : null,
+            'receiptFooter' => isset($b['receiptFooter']) ? (string) $b['receiptFooter'] : null,
+            'currency' => (string) ($b['currency'] ?? 'KES'),
+            'paperWidthMm' => (int) ($b['paperWidthMm'] ?? 58),
+            // app 2.1.5's receipt details, so the lite till prints the same receipt (null = not set; '' is a
+            // detail that was taken away, so also none)
+            'poBox' => self::detail($b, 'poBox'),
+            'email' => self::detail($b, 'email'),
+            'receiptPaymentType' => in_array($b['receiptPaymentType'] ?? null, ['paybill', 'buy_goods', 'pochi'], true)
+                ? $b['receiptPaymentType'] : null,
+            'receiptPaymentNumber' => self::detail($b, 'receiptPaymentNumber'),
+            'receiptPaymentAccount' => self::detail($b, 'receiptPaymentAccount'),
+        ];
     }
 
     /** A receipt detail of the business settings as text, or null when it is not set (absent, null, '' or not text). */

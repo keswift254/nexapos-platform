@@ -20,6 +20,9 @@ use Platform\Services\PaystackClient;
 use Platform\Services\ChemistFields;
 use Platform\Services\LiteCatalog;
 use Platform\Services\LiteReport;
+use Platform\Services\DashboardReport;
+use Platform\Services\DashboardRefusal;
+use Platform\Services\OwnerDashboard;
 use Platform\Services\LiteSale;
 use Platform\Services\SyncGuard;
 use Platform\Services\SyncGuardViolation;
@@ -2476,6 +2479,136 @@ if ($action === 'lite_catalog' && $method === 'GET') {
         'license' => shopLicenseView($client),
         'server_time' => gmdate('Y-m-d\TH:i:s\Z'),
     ], LiteCatalog::build($pdo, (int) $client['shop_id'])));
+}
+
+// ---- The owner dashboard (2026-12-24) ---------------------------------------------------------------------------------
+// nexapos.cc/dashboard/: an owner signs in with a dashboard account of their own and sees the reports of every shop they
+// linked with an invite code from the shop's primary device (OwnerDashboard: accounts, sessions, links, paid licenses
+// only; DashboardReport: the numbers, by the same rules as the apps' Reports). The session token comes as
+// "Authorization: Bearer <token>". Every refusal answers {success: false, reason, message} with words the page shows.
+if (str_starts_with($action, 'dash_')) {
+    $dashboard = new OwnerDashboard($pdo, $platformConfig);
+    $dashIp = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+    $dashBody = $method === 'POST' ? requestBody() : [];
+    $dashText = static fn (string $key): string => is_string($dashBody[$key] ?? null) ? (string) $dashBody[$key] : '';
+    $dashWant = static function (string $wanted) use ($method): void {
+        if ($method !== $wanted) {
+            jsonResponse(['success' => false, 'reason' => 'bad_request', 'message' => 'Use ' . $wanted . ' for this.'], 405);
+        }
+    };
+    // The periods a report covers, chosen by the page in the owner's own local time: `bounds` UTC instants (sales) and
+    // `dates` the same edges as plain dates (expenses), ascending, one more edge than periods.
+    $dashPeriods = static function (int $maxEdges): array {
+        $bounds = array_values(array_filter(explode(',', (string) ($_GET['bounds'] ?? '')), static fn (string $v): bool => $v !== ''));
+        $dates = array_values(array_filter(explode(',', (string) ($_GET['dates'] ?? '')), static fn (string $v): bool => $v !== ''));
+        $instant = '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/';
+        $plainDate = '/^\d{4}-\d{2}-\d{2}$/';
+        $valid = count($bounds) >= 2 && count($bounds) <= $maxEdges && count($dates) === count($bounds);
+        for ($i = 0; $valid && $i < count($bounds); $i++) {
+            $valid = preg_match($instant, $bounds[$i]) === 1 && preg_match($plainDate, $dates[$i]) === 1
+                && strtotime($bounds[$i]) !== false && strtotime($dates[$i]) !== false
+                && ($i === 0 || (strcmp($bounds[$i], $bounds[$i - 1]) > 0 && strcmp($dates[$i], $dates[$i - 1]) > 0));
+        }
+        if (!$valid) {
+            jsonResponse(['success' => false, 'reason' => 'bad_request', 'message' => 'bounds and dates must be 2 to ' . $maxEdges . ' matching, increasing edges (UTC instants like 2026-11-12T00:00:00.000Z and dates like 2026-11-12).'], 422);
+        }
+        if ((strtotime($dates[count($dates) - 1]) - strtotime($dates[0])) / 86400 > 400) {
+            jsonResponse(['success' => false, 'reason' => 'bad_request', 'message' => 'A report covers at most 400 days.'], 422);
+        }
+        return [$bounds, $dates];
+    };
+    try {
+        // Signing up, in, and resetting a forgotten password: no session yet.
+        if ($action === 'dash_sign_up') {
+            $dashWant('POST');
+            $dashboard->startSignUp($dashText('email'), $dashText('name'), $dashText('password'), $dashIp);
+            jsonResponse(['success' => true, 'message' => 'We sent a 6-digit code to your email. Enter it to finish.']);
+        }
+        if ($action === 'dash_sign_up_finish') {
+            $dashWant('POST');
+            $made = $dashboard->finishSignUp($dashText('email'), $dashText('code'), $dashIp);
+            jsonResponse(['success' => true, 'token' => $made['token'], 'account' => $made['account'], 'shops' => []], 201);
+        }
+        if ($action === 'dash_sign_in') {
+            $dashWant('POST');
+            $signedIn = $dashboard->signIn($dashText('email'), $dashText('password'), $dashIp);
+            jsonResponse(['success' => true, 'token' => $signedIn['token'], 'account' => $signedIn['account']]);
+        }
+        if ($action === 'dash_reset') {
+            $dashWant('POST');
+            $dashboard->startReset($dashText('email'), $dashIp);
+            jsonResponse(['success' => true, 'message' => 'If there is a dashboard account for this email, we sent it a 6-digit code.']);
+        }
+        if ($action === 'dash_reset_finish') {
+            $dashWant('POST');
+            $reset = $dashboard->finishReset($dashText('email'), $dashText('code'), $dashText('password'), $dashIp);
+            jsonResponse(['success' => true, 'token' => $reset['token'], 'account' => $reset['account']]);
+        }
+
+        // Everything else needs a signed-in account.
+        $dashToken = preg_match('/^Bearer\s+([0-9a-f]{64})$/i', trim(headerValue('Authorization')), $dashMatch) === 1 ? strtolower($dashMatch[1]) : '';
+        $dashAccount = $dashToken === '' ? null : $dashboard->session($dashToken);
+        if ($dashAccount === null) {
+            jsonResponse(['success' => false, 'reason' => 'signed_out', 'message' => 'Please sign in again.'], 401);
+        }
+        $dashAccountId = (int) $dashAccount['id'];
+
+        if ($action === 'dash_sign_out') {
+            $dashWant('POST');
+            $dashboard->signOut($dashToken);
+            jsonResponse(['success' => true]);
+        }
+        if ($action === 'dash_me') {
+            $dashWant('GET');
+            jsonResponse(['success' => true, 'account' => OwnerDashboard::publicAccount($dashAccount), 'shops' => $dashboard->links($dashAccountId)]);
+        }
+        if ($action === 'dash_link') {
+            $dashWant('POST');
+            $linked = $dashboard->link($dashAccount, $dashText('code'), $dashIp);
+            jsonResponse(['success' => true, 'shop' => $linked, 'shops' => $dashboard->links($dashAccountId)], 201);
+        }
+        if ($action === 'dash_unlink') {
+            $dashWant('POST');
+            $dashboard->unlink($dashAccountId, (int) ($dashBody['link_id'] ?? 0));
+            jsonResponse(['success' => true, 'shops' => $dashboard->links($dashAccountId)]);
+        }
+        // Every linked shop side by side: for each, the figures of each period (today, this week...). A shop that cannot
+        // be shown says why (removed from the shop's devices, or no paid license) instead of failing the whole page.
+        if ($action === 'dash_overview') {
+            $dashWant('GET');
+            [$bounds, $dates] = $dashPeriods(17);
+            $shops = [];
+            foreach ($dashboard->links($dashAccountId) as $link) {
+                $entry = ['link_id' => $link['link_id'], 'shop_id' => $link['shop_id'], 'name' => $link['name'], 'linked_at' => $link['linked_at']];
+                try {
+                    $shop = $dashboard->shopFor($dashAccountId, $link['link_id']);
+                    $entry['name'] = $shop['name'];
+                    $entry['status'] = 'ok';
+                    $entry['periods'] = LiteReport::days($pdo, $shop['shop_id'], $bounds, $dates);
+                } catch (DashboardRefusal $why) {
+                    $entry['status'] = $why->reason;
+                    $entry['message'] = $why->getMessage();
+                }
+                $shops[] = $entry;
+            }
+            jsonResponse(['success' => true, 'server_time' => gmdate('Y-m-d\TH:i:s\Z'), 'shops' => $shops]);
+        }
+        // One shop: totals, the chart (each day, or each month for a long range), top products, cashiers, and the lists.
+        if ($action === 'dash_shop') {
+            $dashWant('GET');
+            [$bounds, $dates] = $dashPeriods(120);
+            $shop = $dashboard->shopFor($dashAccountId, (int) ($_GET['link_id'] ?? 0));
+            jsonResponse(['success' => true, 'server_time' => gmdate('Y-m-d\TH:i:s\Z'), 'shop' => $shop] + DashboardReport::shop($pdo, $shop['shop_id'], $bounds, $dates));
+        }
+        if ($action === 'dash_stock') {
+            $dashWant('GET');
+            $shop = $dashboard->shopFor($dashAccountId, (int) ($_GET['link_id'] ?? 0));
+            jsonResponse(['success' => true, 'server_time' => gmdate('Y-m-d\TH:i:s\Z'), 'shop' => $shop, 'stock' => DashboardReport::stock($pdo, $shop['shop_id'])]);
+        }
+    } catch (DashboardRefusal $refusal) {
+        jsonResponse(['success' => false, 'reason' => $refusal->reason, 'message' => $refusal->getMessage()], $refusal->status);
+    }
+    jsonResponse(['success' => false, 'reason' => 'not_found', 'message' => 'Unknown dashboard action.'], 404);
 }
 
 // The shop's Reports for the lite till: sales, cash / M-Pesa received, expenses and profit over a period, added up across

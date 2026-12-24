@@ -103,9 +103,11 @@ final class LiteReport
      * With [$details] also: the numbers of the sales the period's refunds give back, and how much of each listed sale has
      * been refunded so far (by refunds of ANY date).
      *
+     * Public for the owner dashboard (DashboardReport), which works more out of the same records.
+     *
      * @return array{0:array<string,array<string,mixed>>,1:array<string,list<array<string,mixed>>>,2:array<string,array<string,mixed>>,3:array<string,string>,4:array<string,string>,5:array<string,int>}
      */
-    private static function load(PDO $pdo, int $shopId, string $fromUtc, string $toUtc, string $fromDate, string $toDate, bool $details = false): array
+    public static function load(PDO $pdo, int $shopId, string $fromUtc, string $toUtc, string $fromDate, string $toDate, bool $details = false): array
     {
         $cursorStmt = $pdo->prepare('SELECT COALESCE(MAX(id), 0) FROM sync_changes WHERE shop_id = ?');
         $cursorStmt->execute([$shopId]);

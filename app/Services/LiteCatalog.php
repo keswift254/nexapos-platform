@@ -69,20 +69,7 @@ final class LiteCatalog
             $byTable[explode('/', $key, 2)[0]][] = $payload;
         }
 
-        // Stock: the sum of every stock movement of the product.
-        $stock = [];
-        $sums = $pdo->prepare(
-            "SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.productId')) AS product_id,
-                    SUM(CAST(JSON_EXTRACT(payload, '$.quantity') AS SIGNED)) AS quantity
-             FROM sync_changes
-             WHERE shop_id = ? AND id <= ? AND table_name = 'stock_movements'
-               AND (JSON_EXTRACT(payload, '$.deletedAt') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.deletedAt')) = 'NULL')
-             GROUP BY product_id"
-        );
-        $sums->execute([$shopId, $cursor]);
-        foreach ($sums->fetchAll(PDO::FETCH_ASSOC) as $sum) {
-            $stock[(string) $sum['product_id']] = (int) $sum['quantity'];
-        }
+        $stock = self::stockByProduct($pdo, $shopId, $cursor);
 
         $business = null;
         $chemistOn = false;
@@ -168,6 +155,30 @@ final class LiteCatalog
             'users' => $users,
             'roles' => $roles,
         ];
+    }
+
+    /**
+     * Each product's stock: the sum of every stock movement of the product (product id => quantity), up to [$cursor].
+     * Public for the owner dashboard's stock list (DashboardReport).
+     *
+     * @return array<string,int>
+     */
+    public static function stockByProduct(PDO $pdo, int $shopId, int $cursor): array
+    {
+        $stock = [];
+        $sums = $pdo->prepare(
+            "SELECT JSON_UNQUOTE(JSON_EXTRACT(payload, '$.productId')) AS product_id,
+                    SUM(CAST(JSON_EXTRACT(payload, '$.quantity') AS SIGNED)) AS quantity
+             FROM sync_changes
+             WHERE shop_id = ? AND id <= ? AND table_name = 'stock_movements'
+               AND (JSON_EXTRACT(payload, '$.deletedAt') IS NULL OR JSON_TYPE(JSON_EXTRACT(payload, '$.deletedAt')) = 'NULL')
+             GROUP BY product_id"
+        );
+        $sums->execute([$shopId, $cursor]);
+        foreach ($sums->fetchAll(PDO::FETCH_ASSOC) as $sum) {
+            $stock[(string) $sum['product_id']] = (int) $sum['quantity'];
+        }
+        return $stock;
     }
 
     /**

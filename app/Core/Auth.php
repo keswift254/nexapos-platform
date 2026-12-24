@@ -42,6 +42,9 @@ class Auth
             FROM clients
             JOIN shops ON shops.id = clients.shop_id
             WHERE clients.api_key_hash = ?
+              -- An owner dashboard link (OwnerDashboard) is a member of the shop that only reads reports: no key of its
+              -- is ever handed out, and even so it is never let in as a till.
+              AND clients.channel <> \'dashboard\'
             LIMIT 1
         ');
         $stmt->execute([hash('sha256', trim($matches[1]))]);

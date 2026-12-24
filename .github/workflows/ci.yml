@@ -88,9 +88,11 @@ jobs:
         run: php tests/verify_chemist_fields.php
       - name: Lite expiry (the batch that sells next)
         run: php tests/verify_lite_expiry.php
+      - name: Owner dashboard numbers (top products, cashiers, stock)
+        run: php tests/verify_dashboard_report.php
       - name: Verify initial sync snapshots
         run: php tests/integration/sync_snapshot.php
-      - name: Support chat and ticket emails
+      - name: Support chat, ticket emails and the owner dashboard
         env:
           PLATFORM_SUPPORT_EMAIL_FROM: support@sup.test
           PLATFORM_SUPPORT_SMTP_HOST: 127.0.0.1
@@ -107,6 +109,7 @@ jobs:
           done
           TEST_PLATFORM_URL=http://127.0.0.1:8081/index.php TEST_SMTP_CAPTURE=/tmp/smtp.jsonl php tests/integration/support_chat.php
           TEST_PLATFORM_URL=http://127.0.0.1:8081/index.php TEST_SMTP_CAPTURE=/tmp/smtp.jsonl php tests/integration/web_chat.php
+          TEST_PLATFORM_URL=http://127.0.0.1:8081/index.php TEST_SMTP_CAPTURE=/tmp/smtp.jsonl php tests/integration/owner_dashboard.php
       - name: Show server logs on failure
         if: failure()
         run: cat /tmp/platform.log /tmp/paystack.log /tmp/platform-chat.log /tmp/smtp.log

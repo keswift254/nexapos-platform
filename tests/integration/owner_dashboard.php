@@ -1,0 +1,296 @@
+<?php
+
+declare(strict_types=1);
+
+// The owner dashboard end to end over HTTP (OwnerDashboard, DashboardReport, the dash_* actions): an account made with an
+// emailed code, signing in and the limits on it, a forgotten password, linking shops with the invite code from the
+// shop's primary device (paid licenses only, the code kept when refused), the member it adds (in the shop's device list,
+// never usable as a till, never asked about at the license server), the reports, revoking it in the app, unlinking.
+// Needs the platform server with the fake SMTP server (codes are read from TEST_SMTP_CAPTURE) and the fake license
+// server (FAKE_LICENSE_STATE), like support_chat.php.
+//
+//   TEST_PLATFORM_URL=http://127.0.0.1:8081/index.php TEST_SMTP_CAPTURE=/tmp/smtp.jsonl php tests/integration/owner_dashboard.php
+
+$baseUrl = getenv('TEST_PLATFORM_URL') ?: 'http://127.0.0.1:8081/index.php';
+$capture = getenv('TEST_SMTP_CAPTURE') ?: '/tmp/smtp.jsonl';
+$stateFile = (string) getenv('FAKE_LICENSE_STATE');
+
+$failures = 0;
+function check(bool $ok, string $what): void
+{
+    global $failures;
+    echo ($ok ? 'PASS  ' : 'FAIL  ') . $what . "\n";
+    if (!$ok) {
+        $failures++;
+    }
+}
+
+function call(string $baseUrl, string $action, string $method = 'GET', ?array $body = null, array $headers = [], array $query = []): array
+{
+    $ch = curl_init($baseUrl . '?' . http_build_query(['action' => $action] + $query));
+    $all = array_merge(['Accept: application/json'], $headers);
+    if ($body !== null) {
+        $all[] = 'Content-Type: application/json';
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_THROW_ON_ERROR));
+    }
+    curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => $method, CURLOPT_HTTPHEADER => $all, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30]);
+    $raw = curl_exec($ch);
+    if ($raw === false) {
+        throw new RuntimeException(curl_error($ch));
+    }
+    $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    return ['status' => $status, 'body' => json_decode((string) $raw, true), 'raw' => (string) $raw];
+}
+
+/** The newest 6-digit code mailed to [$to]. */
+function codeFor(string $capture, string $to): string
+{
+    $code = '';
+    foreach (is_file($capture) ? file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [] as $line) {
+        $event = json_decode($line, true);
+        if (!is_array($event) || ($event['type'] ?? '') !== 'mail' || ($event['to'][0] ?? '') !== $to) {
+            continue;
+        }
+        [, $body] = explode("\r\n\r\n", $event['data'], 2);
+        if (preg_match('/\b(\d{6})\b/', (string) base64_decode(str_replace("\r\n", '', $body)), $m)) {
+            $code = $m[1];
+        }
+    }
+    return $code;
+}
+
+spl_autoload_register(static function (string $class): void {
+    if (str_starts_with($class, 'Platform\\')) {
+        require __DIR__ . '/../../app/' . str_replace('\\', '/', substr($class, 9)) . '.php';
+    }
+});
+$pdo = Platform\Core\Database::connection();
+check($stateFile !== '', 'FAKE_LICENSE_STATE names the fake license server\'s state file');
+$licenses = static function (array $devices) use ($stateFile): void {
+    file_put_contents($stateFile, json_encode(['devices' => $devices, 'fail' => false, 'calls' => 0]));
+};
+$active = ['state' => 'active', 'valid_until' => null, 'never_expires' => true, 'licenses' => 1];
+$expired = ['state' => 'expired', 'valid_until' => '2025-01-01 00:00:00', 'never_expires' => false, 'licenses' => 1];
+
+// A rerun starts clean.
+$pdo->exec("DELETE FROM dashboard_accounts WHERE email LIKE '%@dash.test'");
+$pdo->exec("DELETE FROM dashboard_codes WHERE email LIKE '%@dash.test'");
+$pdo->exec("DELETE FROM dashboard_attempts WHERE email LIKE '%@dash.test' OR ip_address IN ('127.0.0.1', '::1')");
+$pdo->exec('DELETE FROM dashboard_links');
+
+$suffix = bin2hex(random_bytes(3));
+$register = static function (string $deviceId) use ($baseUrl): string {
+    $r = call($baseUrl, 'register_device', 'POST', ['device_id' => $deviceId, 'device_label' => $deviceId, 'registration_secret' => 'secret-' . $deviceId]);
+    if ($r['status'] !== 201) {
+        throw new RuntimeException("Could not register $deviceId: " . $r['raw']);
+    }
+    return $r['body']['api_key'];
+};
+$as = static fn (string $key, string $action, string $method = 'GET', ?array $body = null): array =>
+    call($baseUrl, $action, $method, $body, ['Authorization: Bearer ' . $key]);
+$dash = static fn (string $token, string $action, string $method = 'GET', ?array $body = null, array $query = []): array =>
+    call($baseUrl, $action, $method, $body, ['Authorization: Bearer ' . $token], $query);
+$shopOf = static function (string $deviceId) use ($pdo): int {
+    $stmt = $pdo->prepare('SELECT shop_id FROM clients WHERE device_id = ?');
+    $stmt->execute([$deviceId]);
+    return (int) $stmt->fetchColumn();
+};
+
+// ---- the shops --------------------------------------------------------------------------------------------------------
+// A: paid license, with sales. B: license ended (not a trial: it can make invite codes, but cannot be linked).
+$aMain = "dash-a-$suffix";
+$bMain = "dash-b-$suffix";
+$licenses([$aMain => $active, $bMain => $expired]);
+$aKey = $register($aMain);
+$bKey = $register($bMain);
+$shopA = $shopOf($aMain);
+$shopB = $shopOf($bMain);
+
+// The shop's synced records, as the tills would have pushed them (the reports read sync_changes).
+$rev = 0;
+$put = static function (int $shopId, string $device, string $table, array $row) use ($pdo, &$rev): void {
+    $rev++;
+    $row += ['updatedAt' => '2026-12-24T08:00:00.000000Z', 'deletedAt' => null];
+    $pdo->prepare('INSERT INTO sync_changes (shop_id, table_name, row_id, device_id, local_rev, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        ->execute([$shopId, $table, $row['id'], $device, $rev, $row['updatedAt'], json_encode($row)]);
+};
+$today = gmdate('Y-m-d');
+$tomorrow = gmdate('Y-m-d', time() + 86400);
+$yesterday = gmdate('Y-m-d', time() - 86400);
+$at = static fn (string $day, string $time): string => $day . 'T' . $time . '.000000Z';
+$put($shopA, $aMain, 'business_settings', ['id' => "bs-$suffix", 'businessName' => 'Mama Mboga Kisii']);
+$put($shopA, $aMain, 'users', ['id' => "u1-$suffix", 'name' => 'Amina']);
+$put($shopA, $aMain, 'users', ['id' => "u2-$suffix", 'name' => 'Brian']);
+$put($shopA, $aMain, 'products', ['id' => "p1-$suffix", 'name' => 'Soda', 'reorderLevel' => 5, 'costPriceCents' => 600, 'retailPriceCents' => 1000, 'status' => 'active']);
+$put($shopA, $aMain, 'products', ['id' => "p2-$suffix", 'name' => 'Bread', 'reorderLevel' => 2, 'costPriceCents' => 4000, 'retailPriceCents' => 5000, 'status' => 'active']);
+$put($shopA, $aMain, 'stock_movements', ['id' => "m1-$suffix", 'productId' => "p1-$suffix", 'quantity' => 4]);
+$put($shopA, $aMain, 'stock_movements', ['id' => "m2-$suffix", 'productId' => "p2-$suffix", 'quantity' => 20]);
+$sale = static fn (string $id, string $createdAt, string $user, int $total, array $extra = []): array => array_merge(['id' => $id, 'createdAt' => $createdAt,
+    'saleNumber' => 'S-' . $id, 'userId' => $user, 'saleType' => 'retail', 'paymentMethod' => 'cash', 'subtotalCents' => $total, 'discountCents' => 0,
+    'totalCents' => $total, 'cashReceivedCents' => null, 'status' => 'paid'], $extra);
+$line = static fn (string $id, string $saleId, string $productId, string $name, int $qty, int $unit, int $cost): array => ['id' => $id, 'saleId' => $saleId,
+    'productId' => $productId, 'itemName' => $name, 'quantity' => $qty, 'unitPriceCents' => $unit, 'costPriceCents' => $cost, 'lineTotalCents' => $qty * $unit,
+    'createdAt' => '2026-12-24T08:00:00.000000Z'];
+// today: Amina 2 sodas + 1 bread (cash, 7000), Brian 3 sodas by M-Pesa (3000); yesterday: Amina 1 bread (5000)
+$put($shopA, $aMain, 'sales', $sale("s1-$suffix", $at($today, '00:30:00'), "u1-$suffix", 7000));
+$put($shopA, $aMain, 'sale_items', $line("i1-$suffix", "s1-$suffix", "p1-$suffix", 'Soda', 2, 1000, 600));
+$put($shopA, $aMain, 'sale_items', $line("i2-$suffix", "s1-$suffix", "p2-$suffix", 'Bread', 1, 5000, 4000));
+$put($shopA, $aMain, 'sales', $sale("s2-$suffix", $at($today, '00:40:00'), "u2-$suffix", 3000, ['paymentMethod' => 'mpesa']));
+$put($shopA, $aMain, 'sale_items', $line("i3-$suffix", "s2-$suffix", "p1-$suffix", 'Soda', 3, 1000, 600));
+$put($shopA, $aMain, 'sales', $sale("s3-$suffix", $at($yesterday, '12:00:00'), "u1-$suffix", 5000));
+$put($shopA, $aMain, 'sale_items', $line("i4-$suffix", "s3-$suffix", "p2-$suffix", 'Bread', 1, 5000, 4000));
+$put($shopA, $aMain, 'expenses', ['id' => "e1-$suffix", 'title' => 'Rent', 'amountCents' => 1500, 'expenseDate' => $today, 'createdAt' => $at($today, '00:10:00')]);
+
+// ---- an account -------------------------------------------------------------------------------------------------------
+$email = "owner-$suffix@dash.test";
+$password = 'correct horse 1';
+check(call($baseUrl, 'dash_me')['status'] === 401, 'without a session: 401');
+check(call($baseUrl, 'dash_sign_up', 'POST', ['email' => 'not-an-email', 'name' => 'Jane', 'password' => $password])['body']['reason'] === 'bad_email', 'a bad email is refused');
+check(call($baseUrl, 'dash_sign_up', 'POST', ['email' => $email, 'name' => 'Jane', 'password' => 'short'])['body']['reason'] === 'bad_password', 'a short password is refused');
+$start = call($baseUrl, 'dash_sign_up', 'POST', ['email' => strtoupper($email), 'name' => ' Jane   Owner ', 'password' => $password]);
+check($start['status'] === 200 && $start['body']['success'] === true, 'sign-up sends a code');
+$code = codeFor($capture, $email);
+check(preg_match('/^\d{6}$/', $code) === 1, 'the code was emailed (to the lower-cased address)');
+check((int) $pdo->query("SELECT COUNT(*) FROM dashboard_accounts WHERE email = " . $pdo->quote($email))->fetchColumn() === 0, 'no account before the code is entered');
+$wrongCode = $code === '000000' ? '111111' : '000000';
+check(call($baseUrl, 'dash_sign_up_finish', 'POST', ['email' => $email, 'code' => $wrongCode])['body']['reason'] === 'wrong_code', 'a wrong code is refused');
+$made = call($baseUrl, 'dash_sign_up_finish', 'POST', ['email' => $email, 'code' => $code]);
+check($made['status'] === 201 && preg_match('/^[0-9a-f]{64}$/', (string) ($made['body']['token'] ?? '')) === 1, 'the right code makes the account and signs in');
+check(($made['body']['account']['name'] ?? '') === 'Jane Owner', 'the name is tidied');
+$reuse = call($baseUrl, 'dash_sign_up_finish', 'POST', ['email' => $email, 'code' => $code]);
+check($reuse['status'] === 422 && $reuse['body']['reason'] === 'code_expired'
+    && (int) $pdo->query('SELECT COUNT(*) FROM dashboard_accounts WHERE email = ' . $pdo->quote($email))->fetchColumn() === 1, 'a code works once: no second account');
+check(call($baseUrl, 'dash_sign_up', 'POST', ['email' => $email, 'name' => 'X', 'password' => $password])['body']['reason'] === 'exists', 'signing up again: already an account');
+$token = $made['body']['token'];
+$me = $dash($token, 'dash_me');
+check($me['status'] === 200 && $me['body']['shops'] === [] && $me['body']['account']['email'] === $email, 'dash_me: the account, no shops yet');
+check((string) $pdo->query("SELECT password_hash FROM dashboard_accounts WHERE email = " . $pdo->quote($email))->fetchColumn() !== $password, 'the password is not stored as it is');
+
+// signing in
+check(call($baseUrl, 'dash_sign_in', 'POST', ['email' => $email, 'password' => 'wrong password'])['status'] === 401, 'a wrong password: 401');
+check(call($baseUrl, 'dash_sign_in', 'POST', ['email' => "nobody-$suffix@dash.test", 'password' => $password])['status'] === 401, 'an unknown email: the same 401');
+$signedIn = call($baseUrl, 'dash_sign_in', 'POST', ['email' => $email, 'password' => $password]);
+check($signedIn['status'] === 200 && $signedIn['body']['token'] !== $token, 'the right password signs in with a new session');
+$token2 = $signedIn['body']['token'];
+
+// ---- linking ----------------------------------------------------------------------------------------------------------
+check($dash($token, 'dash_link', 'POST', ['code' => 'ABC'])['body']['reason'] === 'bad_code', 'a malformed code is refused');
+check($dash($token, 'dash_link', 'POST', ['code' => 'ZZZZ2222'])['body']['reason'] === 'bad_code', 'an unknown code is refused');
+// B has no paid license: refused, and its code is kept.
+$bCode = $as($bKey, 'generate_invite', 'POST', [])['body']['code'] ?? '';
+check($bCode !== '', 'shop B (license ended, not a trial) can make an invite code');
+$bLink = $dash($token, 'dash_link', 'POST', ['code' => $bCode]);
+check($bLink['status'] === 402 && $bLink['body']['reason'] === 'license_required', 'a shop without a paid license cannot be linked');
+check($pdo->query('SELECT used_at FROM shop_invites WHERE code = ' . $pdo->quote($bCode))->fetchColumn() === null, 'the refused code is not used up');
+// A: linked (the code typed with a space and in small letters).
+$aCode = $as($aKey, 'generate_invite', 'POST', [])['body']['code'];
+$aLink = $dash($token, 'dash_link', 'POST', ['code' => strtolower(substr($aCode, 0, 4) . ' ' . substr($aCode, 4))]);
+check($aLink['status'] === 201 && ($aLink['body']['shop']['name'] ?? '') === 'Mama Mboga Kisii' && $aLink['body']['shop']['paid'] === true, 'shop A is linked, named as its tills name it');
+$linkId = (int) $aLink['body']['shop']['link_id'];
+check($pdo->query('SELECT used_at FROM shop_invites WHERE code = ' . $pdo->quote($aCode))->fetchColumn() !== null, 'the code is used up');
+check($dash($token, 'dash_link', 'POST', ['code' => $aCode])['body']['reason'] === 'bad_code', 'a used code cannot link again');
+$aCode2 = $as($aKey, 'generate_invite', 'POST', [])['body']['code'];
+check($dash($token, 'dash_link', 'POST', ['code' => $aCode2])['body']['reason'] === 'already_linked', 'the same shop twice: already linked');
+check($pdo->query('SELECT used_at FROM shop_invites WHERE code = ' . $pdo->quote($aCode2))->fetchColumn() === null, 'that code is kept');
+
+// The member it added: in the shop's device list, never a till, never asked about at the license server.
+$devices = $as($aKey, 'list_devices')['body']['devices'] ?? [];
+$member = array_values(array_filter($devices, static fn (array $d): bool => $d['channel'] === 'dashboard'));
+check(count($member) === 1 && str_starts_with($member[0]['device_label'], 'Owner dashboard (o') && (int) $member[0]['is_owner'] === 0, 'the shop\'s device list shows "Owner dashboard (o•••@dash.test)"');
+$memberId = (int) ($member[0]['id'] ?? 0);
+$pdo->prepare('UPDATE clients SET api_key_hash = ? WHERE id = ?')->execute([hash('sha256', 'known-dashboard-key'), $memberId]);
+check($as('known-dashboard-key', 'pull_changes')['status'] === 401, 'the member can never be used as a till, even with its key');
+check($as('known-dashboard-key', 'push_changes', 'POST', ['changes' => []])['status'] === 401, 'nor push');
+(new Platform\Services\LicenseCheck($pdo, require __DIR__ . '/../../config/platform.php'))->refresh([$shopA], 5);
+$detail = (string) $pdo->query("SELECT license_verified_detail FROM shops WHERE id = $shopA")->fetchColumn();
+check(!str_contains($detail, 'dashboard-') && $pdo->query("SELECT license_verified_state FROM shops WHERE id = $shopA")->fetchColumn() === 'active', 'the license check skips the member and the shop stays licensed');
+
+// ---- the reports ------------------------------------------------------------------------------------------------------
+$edges = ['bounds' => $at($yesterday, '00:00:00') . ',' . $at($today, '00:00:00') . ',' . $at($tomorrow, '00:00:00'), 'dates' => "$yesterday,$today,$tomorrow"];
+$edges['bounds'] = str_replace('.000000Z', '.000Z', $edges['bounds']);
+$overview = $dash($token, 'dash_overview', 'GET', null, $edges);
+$oa = $overview['body']['shops'][0] ?? [];
+check($overview['status'] === 200 && ($oa['status'] ?? '') === 'ok' && count($oa['periods'] ?? []) === 2, 'overview: shop A with yesterday and today');
+check(($oa['periods'][0]['salesTotalCents'] ?? null) === 5000 && ($oa['periods'][1]['salesTotalCents'] ?? null) === 10000, 'overview: sales yesterday 50.00, today 100.00');
+check(($oa['periods'][1]['transactionCount'] ?? null) === 2 && ($oa['periods'][1]['expensesTotalCents'] ?? null) === 1500, 'overview: 2 sales and 15.00 expenses today');
+check(($oa['periods'][1]['grossProfitCents'] ?? null) === 10000 - 5 * 600 - 4000 && ($oa['periods'][1]['netProfitCents'] ?? null) === 3000 - 1500, 'overview: profit today');
+
+$report = $dash($token, 'dash_shop', 'GET', null, $edges + ['link_id' => $linkId]);
+$summary = $report['body']['summary'] ?? [];
+check($report['status'] === 200 && ($summary['salesTotalCents'] ?? null) === 15000 && ($summary['transactionCount'] ?? null) === 3, 'shop report: 150.00 from 3 sales over both days');
+check(($summary['cashReceivedCents'] ?? null) === 12000 && ($summary['mpesaCents'] ?? null) === 3000, 'shop report: cash and M-Pesa');
+check(count($report['body']['series'] ?? []) === 2 && count($summary['sales'] ?? []) === 3, 'shop report: the chart has both days, the list has the 3 sales');
+check(array_column($report['body']['products']['list'] ?? [], 'name') === ['Bread', 'Soda'] && ($report['body']['products']['list'][1]['units'] ?? null) === 5, 'top products: bread (100.00) then soda (5 sold)');
+check(array_column($report['body']['cashiers'] ?? [], 'name') === ['Amina', 'Brian'] && ($report['body']['cashiers'][0]['salesCents'] ?? null) === 12000, 'cashiers: Amina 120.00, then Brian');
+$stock = $dash($token, 'dash_stock', 'GET', null, ['link_id' => $linkId]);
+check($stock['status'] === 200 && ($stock['body']['stock']['lowCount'] ?? null) === 1 && ($stock['body']['stock']['products'][0]['name'] ?? '') === 'Soda', 'stock: soda is low (4 <= 5), listed first');
+check(($stock['body']['stock']['stockValueCents'] ?? null) === 4 * 600 + 20 * 4000, 'stock: value at cost');
+check($dash($token, 'dash_shop', 'GET', null, $edges + ['link_id' => 999999])['status'] === 404, 'a link that is not yours: 404');
+check($dash($token, 'dash_shop', 'GET', null, ['link_id' => $linkId, 'bounds' => 'x', 'dates' => 'y'])['status'] === 422, 'bad periods: 422');
+$seen = $pdo->query("SELECT last_seen_at FROM clients WHERE id = $memberId")->fetchColumn();
+check($seen !== null, 'the app\'s device list shows when the dashboard last looked');
+
+// Another account cannot see shop A.
+$pdo->prepare('INSERT INTO dashboard_accounts (email, name, password_hash, created_at, updated_at) VALUES (?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
+    ->execute(["other-$suffix@dash.test", 'Other', password_hash('other password', PASSWORD_DEFAULT)]);
+$other = call($baseUrl, 'dash_sign_in', 'POST', ['email' => "other-$suffix@dash.test", 'password' => 'other password'])['body']['token'];
+check($dash($other, 'dash_shop', 'GET', null, $edges + ['link_id' => $linkId])['status'] === 404 && $dash($other, 'dash_stock', 'GET', null, ['link_id' => $linkId])['status'] === 404, 'another account cannot read the shop');
+check($dash($other, 'dash_unlink', 'POST', ['link_id' => $linkId])['status'] === 404, 'nor unlink it');
+
+// ---- the license ends ---------------------------------------------------------------------------------------------------
+$licenses([$aMain => $expired, $bMain => $expired]);
+$pdo->exec("UPDATE shops SET license_verified_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 7 HOUR) WHERE id = $shopA");
+$lapsed = $dash($token, 'dash_shop', 'GET', null, $edges + ['link_id' => $linkId]);
+check($lapsed['status'] === 402 && $lapsed['body']['reason'] === 'license_required', 'once the license ends the shop is not shown');
+$overview = $dash($token, 'dash_overview', 'GET', null, $edges);
+check(($overview['body']['shops'][0]['status'] ?? '') === 'license_required' && !isset($overview['body']['shops'][0]['periods']), 'the overview says why instead of failing');
+$licenses([$aMain => $active, $bMain => $expired]);
+$pdo->exec("UPDATE shops SET license_verified_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 10 MINUTE) WHERE id = $shopA");
+check($dash($token, 'dash_shop', 'GET', null, $edges + ['link_id' => $linkId])['status'] === 200, 'renewed: shown again');
+
+// ---- revoked in the app, linked again, unlinked ---------------------------------------------------------------------------
+check($as($aKey, 'revoke_device', 'POST', ['client_id' => $memberId])['status'] === 200, 'the primary device revokes the dashboard in Devices in This Shop');
+$revoked = $dash($token, 'dash_shop', 'GET', null, $edges + ['link_id' => $linkId]);
+check($revoked['status'] === 403 && $revoked['body']['reason'] === 'removed', 'the dashboard can no longer read the shop');
+check(($dash($token, 'dash_me')['body']['shops'][0]['removed'] ?? false) === true, 'dash_me shows the link as removed');
+$again = $dash($token, 'dash_link', 'POST', ['code' => $aCode2]);
+check($again['status'] === 201 && count($again['body']['shops']) === 1 && $again['body']['shops'][0]['removed'] === false, 'linking again with a new code replaces the removed link');
+$linkId = (int) $again['body']['shop']['link_id'];
+$newMember = (int) $pdo->query("SELECT client_id FROM dashboard_links WHERE id = $linkId")->fetchColumn();
+check($dash($token, 'dash_unlink', 'POST', ['link_id' => $linkId])['status'] === 200, 'unlink');
+check($pdo->query("SELECT status FROM clients WHERE id = $newMember")->fetchColumn() === 'disabled', 'unlinking takes the member out of the shop\'s devices');
+check($dash($token, 'dash_me')['body']['shops'] === [], 'no shops left');
+
+// ---- sessions, a forgotten password, the limits -------------------------------------------------------------------------
+check($dash($token2, 'dash_sign_out', 'POST', [])['status'] === 200 && $dash($token2, 'dash_me')['status'] === 401, 'signing out ends that session');
+check($dash($token, 'dash_me')['status'] === 200, 'the other session goes on');
+$reset = call($baseUrl, 'dash_reset', 'POST', ['email' => $email]);
+check($reset['status'] === 200, 'a reset code is sent');
+check(call($baseUrl, 'dash_reset', 'POST', ['email' => "nobody-$suffix@dash.test"])['body']['message'] === $reset['body']['message'], 'an unknown email gets the same answer');
+$resetCode = codeFor($capture, $email);
+check(preg_match('/^\d{6}$/', $resetCode) === 1, 'the reset code was emailed');
+check(call($baseUrl, 'dash_reset_finish', 'POST', ['email' => $email, 'code' => $resetCode, 'password' => 'x'])['body']['reason'] === 'bad_password', 'a short new password is refused');
+$newPassword = 'a brand new password';
+$done = call($baseUrl, 'dash_reset_finish', 'POST', ['email' => $email, 'code' => $resetCode, 'password' => $newPassword]);
+check($done['status'] === 200 && isset($done['body']['token']), 'the new password is set and signs in');
+check($dash($token, 'dash_me')['status'] === 401, 'a new password signs every other browser out');
+check(call($baseUrl, 'dash_sign_in', 'POST', ['email' => $email, 'password' => $password])['status'] === 401, 'the old password no longer works');
+check(call($baseUrl, 'dash_sign_in', 'POST', ['email' => $email, 'password' => $newPassword])['status'] === 200, 'the new one does');
+
+// Too many wrong passwords lock the account for a while, even with the right one.
+$victim = "locked-$suffix@dash.test";
+$pdo->prepare('INSERT INTO dashboard_accounts (email, name, password_hash, created_at, updated_at) VALUES (?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
+    ->execute([$victim, 'Locked', password_hash('the real password', PASSWORD_DEFAULT)]);
+$pdo->exec("DELETE FROM dashboard_attempts WHERE kind = 'signin'");
+for ($i = 0; $i < 8; $i++) {
+    call($baseUrl, 'dash_sign_in', 'POST', ['email' => $victim, 'password' => "guess $i"]);
+}
+$locked = call($baseUrl, 'dash_sign_in', 'POST', ['email' => $victim, 'password' => 'the real password']);
+check($locked['status'] === 429 && $locked['body']['reason'] === 'locked', 'after 8 wrong passwords the account is locked for a while');
+check(call($baseUrl, 'dash_link', 'GET')['status'] === 401, 'unknown session on another action: 401');
+check(call($baseUrl, 'dash_nonsense', 'GET', null, ['Authorization: Bearer ' . $done['body']['token']])['status'] === 404, 'an unknown dashboard action: 404');
+check(call($baseUrl, 'dash_sign_in', 'GET')['status'] === 405, 'the wrong method: 405');
+
+echo $failures === 0 ? "OK\n" : "FAILED: $failures\n";
+exit($failures === 0 ? 0 : 1);

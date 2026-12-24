@@ -1,6 +1,6 @@
 -- The owner dashboard (2026-12-24): a web page where a shop owner signs in with their own dashboard account (not a till
 -- user, not a nexapos.cc shop account) and sees the reports of every shop they linked. A shop is linked with the invite
--- code its primary device makes (Devices in This Shop): that adds a 'dashboard' member to the shop, which only reads
+-- code its primary device makes (Settings > Sync & Invites > Invite a device): that adds a 'dashboard' member to the shop, which only reads
 -- reports - it has no key a till could use, never pushes or pulls changes - and shows in the shop's device list, where
 -- the owner can revoke it. Only shops with a paid license can be linked or shown.
 -- No foreign keys (on purpose, as for daraja_payments): the live database's older tables were made by hand and by

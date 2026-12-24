@@ -15,7 +15,8 @@ use PDO;
  *    with an emailed code, which also signs every other browser out.
  *  - SESSIONS: a signed-in browser holds a 256-bit token; only its sha256 is kept. A session lasts SESSION_DAYS from
  *    when it was last used.
- *  - LINKING: the shop's primary device makes an invite code (Devices in This Shop, the same code a till joins with);
+ *  - LINKING: the shop's primary device makes an invite code (Settings > Sync & Invites > Invite a device, the same code a
+ *    till joins with);
  *    entering it here adds a 'dashboard' member to the shop. That member has no key anyone holds (Auth refuses the
  *    channel anyway), so it can never push, pull, sell or change anything; it shows in the shop's device list as
  *    "Owner dashboard", where revoking it ends the link. Only a shop whose license, as the license server knows it, is a
@@ -219,14 +220,14 @@ final class OwnerDashboard
         }
         if (!preg_match('/^[23456789A-HJ-NP-Z]{8}$/', $code)) {
             $this->note('link', $ip, $email);
-            throw new DashboardRefusal('That code is not right. It has 8 letters and numbers: make one on the shop\'s primary device in Devices in This Shop.', 422, 'bad_code');
+            throw new DashboardRefusal('That code is not right. It has 8 letters and numbers: make one on the shop\'s primary device in Settings > Sync & Invites > Invite a device.', 422, 'bad_code');
         }
         $peek = $this->pdo->prepare('SELECT shop_id FROM shop_invites WHERE code = ? AND used_at IS NULL AND expires_at > UTC_TIMESTAMP()');
         $peek->execute([$code]);
         $shopId = (int) $peek->fetchColumn();
         if ($shopId <= 0) {
             $this->note('link', $ip, $email);
-            throw new DashboardRefusal('That code is wrong or has expired (a code works for 15 minutes, once). Make a new one on the shop\'s primary device in Devices in This Shop.', 422, 'bad_code');
+            throw new DashboardRefusal('That code is wrong or has expired (a code works for 15 minutes, once). Make a new one on the shop\'s primary device in Settings > Sync & Invites > Invite a device.', 422, 'bad_code');
         }
         foreach ($this->links((int) $account['id']) as $existing) {
             if ($existing['shop_id'] === $shopId && !$existing['removed']) {

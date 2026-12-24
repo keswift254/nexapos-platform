@@ -248,7 +248,7 @@ final class OwnerDashboard
         $state = $this->pdo->prepare('SELECT license_verified_state FROM shops WHERE id = ?');
         $state->execute([$shopId]);
         if ($state->fetchColumn() !== 'active') {
-            throw new DashboardRefusal('The dashboard is for shops with a paid NexaPOS license. This shop has none (a free trial does not count): buy or renew a license in the app\'s My License, then make a new code.', 402, 'license_required');
+            throw new DashboardRefusal('The dashboard is for shops with a paid NexaPOS license. This shop has none (a free trial does not count): buy or renew a license in the app\'s My License, then try again (the same code works for 15 minutes).', 402, 'license_required');
         }
 
         $this->pdo->beginTransaction();

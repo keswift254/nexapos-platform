@@ -46,7 +46,9 @@ final class MaintenanceService
             // The owner dashboard: ended sessions, old codes and the rate-limit counters (OwnerDashboard).
             'dashboard_sessions' => $this->deleteOlderThan('dashboard_sessions', 'expires_at', 0, $batchSize, $maxBatches),
             'dashboard_codes' => $this->deleteOlderThan('dashboard_codes', 'expires_at', 1, $batchSize, $maxBatches),
-            'dashboard_attempts' => $this->deleteOlderThan('dashboard_attempts', 'attempted_at', 7, $batchSize, $maxBatches),
+            // ... except the sign-ins that worked, kept as long as an address stays known (OwnerDashboard::KNOWN_DAYS).
+            'dashboard_attempts' => $this->deleteOlderThan('dashboard_attempts', 'attempted_at', 7, $batchSize, $maxBatches, "AND kind <> 'signin_ok'")
+                + $this->deleteOlderThan('dashboard_attempts', 'attempted_at', OwnerDashboard::KNOWN_DAYS, $batchSize, $maxBatches, "AND kind = 'signin_ok'"),
         ];
     }
 
@@ -87,12 +89,13 @@ final class MaintenanceService
         string $column,
         int $retentionDays,
         int $batchSize,
-        int $maxBatches
+        int $maxBatches,
+        string $andWhere = ''
     ): int {
         $deleted = 0;
         for ($batch = 0; $batch < $maxBatches; $batch++) {
             $count = $this->pdo->exec(
-                "DELETE FROM $table WHERE $column < DATE_SUB(UTC_TIMESTAMP(), INTERVAL $retentionDays DAY) LIMIT $batchSize"
+                "DELETE FROM $table WHERE $column < DATE_SUB(UTC_TIMESTAMP(), INTERVAL $retentionDays DAY) $andWhere LIMIT $batchSize"
             );
             $count = $count === false ? 0 : $count;
             $deleted += $count;

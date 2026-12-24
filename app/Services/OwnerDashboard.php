@@ -23,6 +23,10 @@ use PDO;
  *    PAID one ('active' - not the free trial) can be linked or shown (owner's choice).
  *  - LIMITS: wrong passwords (by address and by email, and an account locks for a while after LOCK_AFTER in a row),
  *    codes sent, wrong codes and wrong invite codes are all counted in dashboard_attempts.
+ *  - KNOWN ADDRESSES (security review 2026-12-25): the limits by email and the account lock would otherwise let anyone
+ *    who knows an owner's email keep them out (ten wrong passwords an hour, four reset codes an hour). A network
+ *    address the account signed in from in the last KNOWN_DAYS is held only to the limits by address, so the owner can
+ *    still sign in and reset from their usual connection while guesses from anywhere else stay slowed down.
  */
 final class OwnerDashboard
 {
@@ -34,6 +38,7 @@ final class OwnerDashboard
     public const LOCK_AFTER = 8;
     public const LOCK_MINUTES = 15;
     public const MAX_LINKS = 50;
+    public const KNOWN_DAYS = 30;
 
     /** kind => [per address, per email, minutes] */
     private const LIMITS = [
@@ -56,7 +61,10 @@ final class OwnerDashboard
         $name = self::name($name);
         self::checkPassword($password);
         if ($this->account($email) !== null) {
-            throw new DashboardRefusal('There is already a dashboard account with this email. Sign in, or reset the password if you forgot it.', 409, 'exists');
+            // The same answer as a new address (no telling which emails have an account): the owner of the address is
+            // told by email instead.
+            $this->sendAlreadyHaveAccount($email, $ip);
+            return;
         }
         $this->sendCode($email, 'signup', $ip, $name, password_hash($password, PASSWORD_DEFAULT));
     }
@@ -79,6 +87,7 @@ final class OwnerDashboard
             throw $e;
         }
         $account = $this->account($email);
+        $this->note('signin_ok', $ip, $email);
         return ['token' => $this->newSession((int) $account['id']), 'account' => self::publicAccount($account)];
     }
 
@@ -86,12 +95,14 @@ final class OwnerDashboard
     public function signIn(string $email, string $password, string $ip): array
     {
         $email = self::email($email);
-        if ($this->tooMany('signin', $ip, $email)) {
+        $known = $this->knownAddress($ip, $email);
+        if ($this->tooMany('signin', $ip, $email, $known)) {
             throw new DashboardRefusal('Too many tries. Wait a while and try again, or reset your password.', 429, 'rate_limited');
         }
         $account = $this->account($email);
-        if ($account !== null && $account['locked_until'] !== null && strtotime($account['locked_until'] . ' UTC') > time()) {
-            throw new DashboardRefusal('Too many wrong passwords. Wait ' . self::LOCK_MINUTES . ' minutes and try again, or reset your password.', 429, 'locked');
+        // Locked: the same words as the limit above, so a lock does not tell that the email has an account.
+        if (!$known && $account !== null && $account['locked_until'] !== null && strtotime($account['locked_until'] . ' UTC') > time()) {
+            throw new DashboardRefusal('Too many tries. Wait a while and try again, or reset your password.', 429, 'rate_limited');
         }
         // An unknown email takes as long as a wrong password, so the answer's timing does not tell which emails have accounts.
         static $dummy = null;
@@ -106,6 +117,7 @@ final class OwnerDashboard
             throw new DashboardRefusal('The email or password is wrong.', 401, 'wrong_password');
         }
         $this->pdo->prepare('UPDATE dashboard_accounts SET failed_sign_ins = 0, locked_until = NULL WHERE id = ?')->execute([$account['id']]);
+        $this->note('signin_ok', $ip, $email);
         if (password_needs_rehash((string) $account['password_hash'], PASSWORD_DEFAULT)) {
             $this->pdo->prepare('UPDATE dashboard_accounts SET password_hash = ?, updated_at = UTC_TIMESTAMP() WHERE id = ?')
                 ->execute([password_hash($password, PASSWORD_DEFAULT), $account['id']]);
@@ -142,6 +154,7 @@ final class OwnerDashboard
             ->execute([password_hash($password, PASSWORD_DEFAULT), $account['id']]);
         // A new password signs every other browser out.
         $this->pdo->prepare('DELETE FROM dashboard_sessions WHERE account_id = ?')->execute([$account['id']]);
+        $this->note('signin_ok', $ip, $email);
         return ['token' => $this->newSession((int) $account['id']), 'account' => self::publicAccount($account)];
     }
 
@@ -475,9 +488,25 @@ final class OwnerDashboard
         return $token;
     }
 
+    /** Sign-up with an address that already has an account: tells its owner by email (limited like a code). */
+    private function sendAlreadyHaveAccount(string $email, string $ip): void
+    {
+        if ($this->tooMany('code_send', $ip, $email, $this->knownAddress($ip, $email))) {
+            throw new DashboardRefusal('Too many codes asked for. Wait a while and try again.', 429, 'rate_limited');
+        }
+        $this->note('code_send', $ip, $email);
+        $body = "Someone asked to make a NexaPOS dashboard account with this email, but you already have one.\n\n"
+            . "Sign in at https://nexapos.cc/dashboard/ - if you forgot your password, choose \"Forgot password?\" there.\n\n"
+            . "If it was not you, you can ignore this email: nothing was changed.\n\nNexaPOS\n";
+        $mailer = $this->mailer ?? SupportMailer::fromConfig($this->config);
+        if (!$mailer->send($email, 'You already have a NexaPOS dashboard account', $body)) {
+            throw new DashboardRefusal('The email with your code could not be sent. Try again in a few minutes.', 503, 'mail_failed');
+        }
+    }
+
     private function sendCode(string $email, string $purpose, string $ip, ?string $pendingName = null, ?string $pendingPasswordHash = null): void
     {
-        if ($this->tooMany('code_send', $ip, $email)) {
+        if ($this->tooMany('code_send', $ip, $email, $this->knownAddress($ip, $email))) {
             throw new DashboardRefusal('Too many codes asked for. Wait a while and try again.', 429, 'rate_limited');
         }
         $this->note('code_send', $ip, $email);
@@ -504,7 +533,7 @@ final class OwnerDashboard
     /** The newest unused code of this kind, if [$code] is it; a wrong code counts as a try. */
     private function useCode(string $email, string $purpose, string $code, string $ip): array
     {
-        if ($this->tooMany('code_wrong', $ip, $email)) {
+        if ($this->tooMany('code_wrong', $ip, $email, $this->knownAddress($ip, $email))) {
             throw new DashboardRefusal('Too many wrong codes. Wait a while and ask for a new code.', 429, 'rate_limited');
         }
         $find = $this->pdo->prepare('SELECT * FROM dashboard_codes WHERE email = ? AND purpose = ? AND used_at IS NULL AND expires_at > UTC_TIMESTAMP()
@@ -536,7 +565,8 @@ final class OwnerDashboard
         return hash('sha256', $email . '|' . $code);
     }
 
-    private function tooMany(string $kind, string $ip, string $email): bool
+    /** $byAddressOnly: a known address (knownAddress) is held only to the limit by address, not the one by email. */
+    private function tooMany(string $kind, string $ip, string $email, bool $byAddressOnly = false): bool
     {
         [$perIp, $perEmail, $minutes] = self::LIMITS[$kind];
         $byIp = $this->pdo->prepare('SELECT COUNT(*) FROM dashboard_attempts WHERE kind = ? AND ip_address = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? MINUTE)');
@@ -544,9 +574,24 @@ final class OwnerDashboard
         if ((int) $byIp->fetchColumn() >= $perIp) {
             return true;
         }
+        if ($byAddressOnly) {
+            return false;
+        }
         $byEmail = $this->pdo->prepare('SELECT COUNT(*) FROM dashboard_attempts WHERE kind = ? AND email = ? AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? MINUTE)');
         $byEmail->execute([$kind, $email, $minutes]);
         return (int) $byEmail->fetchColumn() >= $perEmail;
+    }
+
+    /** Did this account sign in from this network address in the last KNOWN_DAYS (see KNOWN ADDRESSES above)? */
+    private function knownAddress(string $ip, string $email): bool
+    {
+        if ($ip === '') {
+            return false;
+        }
+        $find = $this->pdo->prepare("SELECT 1 FROM dashboard_attempts WHERE kind = 'signin_ok' AND ip_address = ? AND email = ?
+            AND attempted_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL ? DAY) LIMIT 1");
+        $find->execute([$ip, $email, self::KNOWN_DAYS]);
+        return $find->fetchColumn() !== false;
     }
 
     private function note(string $kind, string $ip, string $email): void

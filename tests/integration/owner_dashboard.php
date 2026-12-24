@@ -163,7 +163,20 @@ check(($made['body']['account']['name'] ?? '') === 'Jane Owner', 'the name is ti
 $reuse = call($baseUrl, 'dash_sign_up_finish', 'POST', ['email' => $email, 'code' => $code]);
 check($reuse['status'] === 422 && $reuse['body']['reason'] === 'code_expired'
     && (int) $pdo->query('SELECT COUNT(*) FROM dashboard_accounts WHERE email = ' . $pdo->quote($email))->fetchColumn() === 1, 'a code works once: no second account');
-check(call($baseUrl, 'dash_sign_up', 'POST', ['email' => $email, 'name' => 'X', 'password' => $password])['body']['reason'] === 'exists', 'signing up again: already an account');
+// Signing up again: the same answer as a new address (no telling which emails have an account); the email says so.
+$again = call($baseUrl, 'dash_sign_up', 'POST', ['email' => $email, 'name' => 'X', 'password' => $password]);
+check($again['status'] === 200 && $again['body']['success'] === true && $again['body']['message'] === $start['body']['message'], 'signing up again: the same answer as a new address');
+$lastMail = '';
+foreach (file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $mailLine) {
+    $mailEvent = json_decode($mailLine, true);
+    if (is_array($mailEvent) && ($mailEvent['type'] ?? '') === 'mail' && ($mailEvent['to'][0] ?? '') === $email) {
+        [, $mailBody] = explode("\r\n\r\n", $mailEvent['data'], 2);
+        $lastMail = (string) base64_decode(str_replace("\r\n", '', $mailBody));
+    }
+}
+check(str_contains($lastMail, 'you already have one') && preg_match('/\b\d{6}\b/', $lastMail) !== 1, 'signing up again: the owner is told by email, with no code');
+check((int) $pdo->query("SELECT COUNT(*) FROM dashboard_codes WHERE email = " . $pdo->quote($email) . " AND purpose = 'signup' AND used_at IS NULL")->fetchColumn() === 0, 'signing up again: no sign-up code is made');
+check((int) $pdo->query("SELECT COUNT(*) FROM dashboard_attempts WHERE kind = 'signin_ok' AND email = " . $pdo->quote($email))->fetchColumn() === 1, 'making the account remembers the address it was made from');
 $token = $made['body']['token'];
 $me = $dash($token, 'dash_me');
 check($me['status'] === 200 && $me['body']['shops'] === [] && $me['body']['account']['email'] === $email, 'dash_me: the account, no shops yet');
@@ -329,10 +342,34 @@ for ($i = 0; $i < 8; $i++) {
     call($baseUrl, 'dash_sign_in', 'POST', ['email' => $victim, 'password' => "guess $i"]);
 }
 $locked = call($baseUrl, 'dash_sign_in', 'POST', ['email' => $victim, 'password' => 'the real password']);
-check($locked['status'] === 429 && $locked['body']['reason'] === 'locked', 'after 8 wrong passwords the account is locked for a while');
+check($locked['status'] === 429 && $locked['body']['reason'] === 'rate_limited', 'after 8 wrong passwords the account is locked for a while (the same words as any limit)');
+$unknownMany = call($baseUrl, 'dash_sign_in', 'POST', ['email' => "nobody-else-$suffix@dash.test", 'password' => 'x']);
+check($unknownMany['body']['reason'] !== 'locked', 'a lock never answers with words of its own');
+// The owner's usual address (where the account signed in before) still gets in: a stranger who knows the email
+// cannot keep the owner out by guessing wrong (security review 2026-12-25).
+$pdo->prepare("INSERT INTO dashboard_attempts (kind, ip_address, email, attempted_at) VALUES ('signin_ok', '127.0.0.1', ?, DATE_SUB(UTC_TIMESTAMP(), INTERVAL 3 DAY))")->execute([$victim]);
+for ($i = 0; $i < 4; $i++) {
+    call($baseUrl, 'dash_sign_in', 'POST', ['email' => $victim, 'password' => "more guesses $i"]);
+}
+$owner = call($baseUrl, 'dash_sign_in', 'POST', ['email' => $victim, 'password' => 'the real password']);
+check($owner['status'] === 200 && isset($owner['body']['token']), 'from an address it signed in from before, the right password works even while the account is locked');
+$wrongKnown = call($baseUrl, 'dash_sign_in', 'POST', ['email' => $victim, 'password' => 'still wrong']);
+check($wrongKnown['status'] === 401, 'a wrong password from a known address is still refused');
+$pdo->exec("UPDATE dashboard_attempts SET attempted_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 31 DAY) WHERE kind = 'signin_ok' AND email = " . $pdo->quote($victim));
+$pdo->prepare('UPDATE dashboard_accounts SET locked_until = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE) WHERE email = ?')->execute([$victim]);
+check(call($baseUrl, 'dash_sign_in', 'POST', ['email' => $victim, 'password' => 'the real password'])['status'] === 429, 'an address last used more than 30 days ago is not known any more: the lock holds');
 check(call($baseUrl, 'dash_link', 'GET')['status'] === 401, 'unknown session on another action: 401');
 check(call($baseUrl, 'dash_nonsense', 'GET', null, ['Authorization: Bearer ' . $done['body']['token']])['status'] === 404, 'an unknown dashboard action: 404');
 check(call($baseUrl, 'dash_sign_in', 'GET')['status'] === 405, 'the wrong method: 405');
+
+// The clean-up keeps a known address for 30 days but the failed tries only for 7.
+$pdo->prepare("INSERT INTO dashboard_attempts (kind, ip_address, email, attempted_at) VALUES
+    ('signin_ok', '10.9.9.1', ?, DATE_SUB(UTC_TIMESTAMP(), INTERVAL 10 DAY)),
+    ('signin', '10.9.9.2', ?, DATE_SUB(UTC_TIMESTAMP(), INTERVAL 10 DAY)),
+    ('signin_ok', '10.9.9.3', ?, DATE_SUB(UTC_TIMESTAMP(), INTERVAL 40 DAY))")->execute(["keep-$suffix@dash.test", "keep-$suffix@dash.test", "keep-$suffix@dash.test"]);
+$maint = call($baseUrl, 'run_maintenance', 'POST', [], ['X-Admin-Secret: ' . (getenv('PLATFORM_ADMIN_SECRET') ?: 'integration-admin')]);
+$left = $pdo->query("SELECT ip_address FROM dashboard_attempts WHERE email = " . $pdo->quote("keep-$suffix@dash.test") . " ORDER BY ip_address")->fetchAll(PDO::FETCH_COLUMN);
+check($maint['status'] === 200 && $left === ['10.9.9.1'], 'clean-up: a 10-day-old known address stays, a 10-day-old wrong try and a 40-day-old address go (left: ' . implode(',', $left) . ')');
 
 echo $failures === 0 ? "OK\n" : "FAILED: $failures\n";
 exit($failures === 0 ? 0 : 1);

@@ -134,6 +134,137 @@ final class DashboardReport
         return $list;
     }
 
+    /**
+     * One sale's receipt, as the tills print it: the shop's details (LiteCatalog::businessDetails), the sale (number, time,
+     * cashier, customer, type, totals, cash received), its items in the order they were rung up, and how it was paid (each
+     * payment record with its M-Pesa code). A refund also says which sale it gives back and why. Null when the shop has no
+     * such sale (or it was deleted). Read-only.
+     *
+     * @return array{receipt:array<string,mixed>,business:array<string,mixed>}|null
+     */
+    public static function receipt(PDO $pdo, int $shopId, string $saleId): ?array
+    {
+        if ($saleId === '' || strlen($saleId) > 100) {
+            return null;
+        }
+        $cursorStmt = $pdo->prepare('SELECT COALESCE(MAX(id), 0) FROM sync_changes WHERE shop_id = ?');
+        $cursorStmt->execute([$shopId]);
+        $cursor = (int) $cursorStmt->fetchColumn();
+
+        $sale = LiteReport::newest($pdo, $shopId, $cursor, 'sales', 'AND row_id = ?', [$saleId])[$saleId] ?? null;
+        if ($sale === null) {
+            return null;
+        }
+        $items = array_values(LiteReport::newest($pdo, $shopId, $cursor, 'sale_items', "AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.saleId')) = ?", [$saleId]));
+        usort($items, static fn (array $a, array $b): int => [(string) ($a['createdAt'] ?? ''), (string) ($a['id'] ?? '')] <=> [(string) ($b['createdAt'] ?? ''), (string) ($b['id'] ?? '')]);
+        $isRefund = ($sale['saleType'] ?? '') === 'refund';
+        $lines = [];
+        foreach ($items as $item) {
+            $quantity = (int) ($item['quantity'] ?? 0);
+            // a line of packs (Chemist features) is written as the till writes it: "Panadol Box (10)"
+            $pack = isset($item['packName'], $item['packUnits']) && $item['packName'] !== '' ? ' ' . $item['packName'] . ' (' . (int) $item['packUnits'] . ')' : '';
+            // as the till stored it (a refund's lines are negative), so the page writes it as the apps' receipt does
+            $lines[] = [
+                'name' => ((string) ($item['itemName'] ?? '') !== '' ? (string) $item['itemName'] : 'Item') . $pack,
+                'quantity' => $quantity,
+                'unitPriceCents' => (int) ($item['unitPriceCents'] ?? 0),
+                'lineTotalCents' => (int) ($item['lineTotalCents'] ?? 0),
+                'priceType' => is_string($item['priceType'] ?? null) ? $item['priceType'] : null,
+            ];
+        }
+        $payments = array_values(LiteReport::newest($pdo, $shopId, $cursor, 'payment_records', "AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.saleId')) = ?", [$saleId]));
+        usort($payments, static fn (array $a, array $b): int => [(string) ($a['createdAt'] ?? ''), (string) ($a['id'] ?? '')] <=> [(string) ($b['createdAt'] ?? ''), (string) ($b['id'] ?? '')]);
+        $paid = [];
+        foreach ($payments as $payment) {
+            $paid[] = [
+                'method' => (string) ($payment['method'] ?? ''),
+                'amountCents' => (int) ($payment['amountCents'] ?? 0),
+                'reference' => is_string($payment['referenceNote'] ?? null) && trim($payment['referenceNote']) !== '' ? trim($payment['referenceNote']) : null,
+                'status' => (string) ($payment['status'] ?? ''),
+            ];
+        }
+        $userId = (string) ($sale['userId'] ?? '');
+        $cashier = $userId === '' ? null : (LiteReport::newest($pdo, $shopId, $cursor, 'users', 'AND row_id = ?', [$userId])[$userId]['name'] ?? null);
+        $refundOf = null;
+        if ($isRefund && ($sale['refundOfSaleId'] ?? '') !== '') {
+            $of = (string) $sale['refundOfSaleId'];
+            $refundOf = LiteReport::newest($pdo, $shopId, $cursor, 'sales', 'AND row_id = ?', [$of])[$of]['saleNumber'] ?? null;
+        }
+        $business = self::business($pdo, $shopId, $cursor);
+        // the M-Pesa code, by the apps' rule (receipt_screen.dart): the customer's code on an M-Pesa (Manual) sale,
+        // Safaricom's receipt code (marked "daraja-receipt:") on a prompt sale; none otherwise
+        $method = (string) ($sale['paymentMethod'] ?? '');
+        $mpesaReference = null;
+        if (!$isRefund && ($method === 'mpesa_manual' || $method === 'paystack')) {
+            $note = $paid[0]['reference'] ?? null;
+            if ($method === 'mpesa_manual') {
+                $mpesaReference = $note;
+            } elseif (is_string($note) && str_starts_with($note, 'daraja-receipt:') && strlen($note) > strlen('daraja-receipt:')) {
+                $mpesaReference = substr($note, strlen('daraja-receipt:'));
+            }
+        }
+        // on a paid sale: how much has been refunded so far (refunds are stored negative)
+        $refunded = 0;
+        if (!$isRefund && ($sale['status'] ?? '') === 'paid') {
+            foreach (LiteReport::newest($pdo, $shopId, $cursor, 'sales', "AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.refundOfSaleId')) = ?", [$saleId]) as $refund) {
+                $refunded -= (int) ($refund['totalCents'] ?? 0);
+            }
+        }
+        $text = static fn (string $key): ?string => is_string($sale[$key] ?? null) && trim($sale[$key]) !== '' ? trim($sale[$key]) : null;
+        $total = (int) ($sale['totalCents'] ?? 0);
+        $cash = isset($sale['cashReceivedCents']) && $sale['cashReceivedCents'] !== null ? (int) $sale['cashReceivedCents'] : null;
+
+        return [
+            'receipt' => [
+                'id' => $saleId,
+                'saleNumber' => (string) ($sale['saleNumber'] ?? ''),
+                'createdAt' => (string) ($sale['createdAt'] ?? ''),
+                'status' => (string) ($sale['status'] ?? ''),
+                'saleType' => (string) ($sale['saleType'] ?? ''),
+                'isRefund' => $isRefund,
+                'cashierName' => is_string($cashier) && $cashier !== '' ? $cashier : null,
+                'customerName' => $text('customerName'),
+                'customerPhone' => $text('customerPhone'),
+                'paymentMethod' => (string) ($sale['paymentMethod'] ?? ''),
+                // as stored: a refund's amounts are negative, as on the apps' refund receipt
+                'subtotalCents' => (int) ($sale['subtotalCents'] ?? 0),
+                'discountCents' => (int) ($sale['discountCents'] ?? 0),
+                'totalCents' => $total,
+                'cashReceivedCents' => $cash,
+                'mpesaReference' => $mpesaReference,
+                'refundedCents' => $refunded,
+                'refundOfSaleNumber' => is_string($refundOf) && $refundOf !== '' ? $refundOf : null,
+                'reason' => $text('refundReason'),
+                'patientName' => $text('patientName'),
+                'prescriberName' => $text('prescriberName'),
+                'prescriptionNumber' => $text('prescriptionNumber'),
+                'lines' => $lines,
+                'payments' => $paid,
+            ],
+            'business' => $business,
+        ];
+    }
+
+    /**
+     * The shop's receipt details (name, address, paper width, where to pay...) as the tills print them, and whether
+     * Chemist features are on (the apps then end a receipt with "We wish you a quick recovery!").
+     *
+     * @return array<string,mixed>
+     */
+    public static function business(PDO $pdo, int $shopId, ?int $cursor = null): array
+    {
+        if ($cursor === null) {
+            $cursorStmt = $pdo->prepare('SELECT COALESCE(MAX(id), 0) FROM sync_changes WHERE shop_id = ?');
+            $cursorStmt->execute([$shopId]);
+            $cursor = (int) $cursorStmt->fetchColumn();
+        }
+        $business = LiteCatalog::businessDetails([]) + ['chemistFeatures' => false];
+        foreach (LiteReport::newest($pdo, $shopId, $cursor, 'business_settings', '', []) as $settings) {
+            $business = LiteCatalog::businessDetails($settings) + ['chemistFeatures' => !empty($settings['chemistFeatures'])];
+        }
+        return $business;
+    }
+
     /** @return array<string,mixed> */
     public static function stock(PDO $pdo, int $shopId): array
     {

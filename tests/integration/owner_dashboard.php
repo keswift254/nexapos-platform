@@ -140,6 +140,8 @@ $put($shopA, $aMain, 'sales', $sale("s2-$suffix", $at($today, '00:40:00'), "u2-$
 $put($shopA, $aMain, 'sale_items', $line("i3-$suffix", "s2-$suffix", "p1-$suffix", 'Soda', 3, 1000, 600));
 $put($shopA, $aMain, 'sales', $sale("s3-$suffix", $at($yesterday, '12:00:00'), "u1-$suffix", 5000));
 $put($shopA, $aMain, 'sale_items', $line("i4-$suffix", "s3-$suffix", "p2-$suffix", 'Bread', 1, 5000, 4000));
+$put($shopA, $aMain, 'business_settings', ['id' => "bs-$suffix", 'businessName' => 'Mama Mboga Kisii', 'address' => 'Market St', 'phone' => '0700111222', 'receiptFooter' => 'Karibu tena', 'paperWidthMm' => 80, 'receiptPaymentType' => 'buy_goods', 'receiptPaymentNumber' => '123456', 'updatedAt' => '2026-12-24T09:00:00.000000Z']);
+$put($shopA, $aMain, 'payment_records', ['id' => "pr2-$suffix", 'saleId' => "s2-$suffix", 'method' => 'mpesa', 'amountCents' => 3000, 'referenceNote' => 'QAB12CD34E', 'status' => 'paid', 'createdAt' => $at($today, '00:40:00')]);
 $put($shopA, $aMain, 'expenses', ['id' => "e1-$suffix", 'title' => 'Rent', 'amountCents' => 1500, 'expenseDate' => $today, 'createdAt' => $at($today, '00:10:00')]);
 
 // ---- an account -------------------------------------------------------------------------------------------------------
@@ -228,6 +230,33 @@ check($stock['status'] === 200 && ($stock['body']['stock']['lowCount'] ?? null) 
 check(($stock['body']['stock']['stockValueCents'] ?? null) === 4 * 600 + 20 * 4000, 'stock: value at cost');
 check($dash($token, 'dash_shop', 'GET', null, $edges + ['link_id' => 999999])['status'] === 404, 'a link that is not yours: 404');
 check($dash($token, 'dash_shop', 'GET', null, ['link_id' => $linkId, 'bounds' => 'x', 'dates' => 'y'])['status'] === 422, 'bad periods: 422');
+// a receipt: the shop's details, the items as rung up, how it was paid
+$receipt = $dash($token, 'dash_receipt', 'GET', null, ['link_id' => $linkId, 'sale_id' => "s1-$suffix"]);
+$rc = $receipt['body']['receipt'] ?? [];
+check($receipt['status'] === 200 && ($rc['saleNumber'] ?? '') === "S-s1-$suffix" && ($rc['cashierName'] ?? '') === 'Amina' && ($rc['totalCents'] ?? null) === 7000, 'receipt: the sale, its cashier and total');
+check(array_column($rc['lines'] ?? [], 'name') === ['Soda', 'Bread'] && ($rc['lines'][0]['quantity'] ?? null) === 2 && ($rc['lines'][0]['unitPriceCents'] ?? null) === 1000 && ($rc['lines'][1]['lineTotalCents'] ?? null) === 5000, 'receipt: the items as rung up');
+check(($report['body']['business']['businessName'] ?? '') === 'Mama Mboga Kisii' && ($report['body']['business']['chemistFeatures'] ?? null) === false, 'the shop report carries the receipt details (for the period report receipt)');
+check(($receipt['body']['business']['businessName'] ?? '') === 'Mama Mboga Kisii' && ($receipt['body']['business']['receiptFooter'] ?? '') === 'Karibu tena' && ($receipt['body']['business']['paperWidthMm'] ?? null) === 80 && ($receipt['body']['business']['receiptPaymentNumber'] ?? '') === '123456', 'receipt: the shop\'s receipt details');
+$receipt2 = $dash($token, 'dash_receipt', 'GET', null, ['link_id' => $linkId, 'sale_id' => "s2-$suffix"]);
+check(($receipt2['body']['receipt']['payments'][0]['reference'] ?? '') === 'QAB12CD34E' && ($receipt2['body']['receipt']['paymentMethod'] ?? '') === 'mpesa', 'receipt: the M-Pesa code');
+check(array_key_exists('mpesaReference', $receipt2['body']['receipt'] ?? []) && $receipt2['body']['receipt']['mpesaReference'] === null, 'receipt: like the apps, a plain "mpesa" sale prints no code');
+// a refund of one soda from sale 1, three days back (outside the report's days): stored negative, as the apps keep it
+$put($shopA, $aMain, 'sales', $sale("r1-$suffix", gmdate('Y-m-d', strtotime('-3 days')) . 'T10:00:00.000000Z', "u1-$suffix", -1000,
+    ['saleType' => 'refund', 'refundOfSaleId' => "s1-$suffix", 'refundReason' => 'Expired', 'subtotalCents' => -1000]));
+$put($shopA, $aMain, 'sale_items', array_merge($line("ri1-$suffix", "r1-$suffix", "p1-$suffix", 'Soda', -1, 1000, 600), ['refundOfItemId' => "i1-$suffix"]));
+$refundReceipt = $dash($token, 'dash_receipt', 'GET', null, ['link_id' => $linkId, 'sale_id' => "r1-$suffix"])['body']['receipt'] ?? [];
+check(($refundReceipt['isRefund'] ?? null) === true && ($refundReceipt['totalCents'] ?? null) === -1000 && ($refundReceipt['lines'][0]['quantity'] ?? null) === -1, 'refund receipt: as stored, negative');
+check(($refundReceipt['refundOfSaleNumber'] ?? '') === "S-s1-$suffix" && ($refundReceipt['reason'] ?? '') === 'Expired', 'refund receipt: what it refunds and why');
+check(($dash($token, 'dash_receipt', 'GET', null, ['link_id' => $linkId, 'sale_id' => "s1-$suffix"])['body']['receipt']['refundedCents'] ?? null) === 1000, 'the sale\'s receipt says 10.00 has been refunded');
+check($dash($token, 'dash_receipt', 'GET', null, ['link_id' => $linkId, 'sale_id' => 'nope'])['status'] === 404, 'receipt: an unknown sale is 404');
+check($dash($token, 'dash_receipt', 'GET', null, ['link_id' => $linkId, 'sale_id' => "e1-$suffix"])['status'] === 404, 'receipt: an expense id is not a sale');
+// online or offline: the shop's devices, not the dashboard itself
+$presence = $report['body']['presence'] ?? [];
+check(($presence['online'] ?? null) === true && ($presence['deviceCount'] ?? null) === 1 && ($presence['devices'][0]['primary'] ?? null) === true, 'presence: the main device checked in just now, so the shop is online (the dashboard is not counted)');
+check(($oa['presence']['online'] ?? null) === true, 'presence: the overview says online too');
+$pdo->exec("UPDATE clients SET last_seen_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 10 MINUTE) WHERE device_id = " . $pdo->quote($aMain));
+$quiet = $dash($token, 'dash_shop', 'GET', null, $edges + ['link_id' => $linkId])['body']['presence'] ?? [];
+check(($quiet['online'] ?? null) === false && ($quiet['lastSeenSecondsAgo'] ?? 0) >= 595 && ($quiet['lastSeenSecondsAgo'] ?? 0) < 700, 'presence: nothing for 10 minutes: offline, last seen 10 minutes ago');
 $seen = $pdo->query("SELECT last_seen_at FROM clients WHERE id = $memberId")->fetchColumn();
 check($seen !== null, 'the app\'s device list shows when the dashboard last looked');
 
@@ -237,6 +266,19 @@ $pdo->prepare('INSERT INTO dashboard_accounts (email, name, password_hash, creat
 $other = call($baseUrl, 'dash_sign_in', 'POST', ['email' => "other-$suffix@dash.test", 'password' => 'other password'])['body']['token'];
 check($dash($other, 'dash_shop', 'GET', null, $edges + ['link_id' => $linkId])['status'] === 404 && $dash($other, 'dash_stock', 'GET', null, ['link_id' => $linkId])['status'] === 404, 'another account cannot read the shop');
 check($dash($other, 'dash_unlink', 'POST', ['link_id' => $linkId])['status'] === 404, 'nor unlink it');
+check($dash($other, 'dash_receipt', 'GET', null, ['link_id' => $linkId, 'sale_id' => "s1-$suffix"])['status'] === 404, 'nor read its receipts');
+check(count($report['body']['viewers'] ?? []) === 1 && ($report['body']['viewers'][0]['you'] ?? null) === true && ($report['body']['viewers'][0]['email'] ?? '') === "o\u{2022}\u{2022}\u{2022}@dash.test", 'viewers: only me so far, my email partly hidden');
+// a second person links the same shop with their own code: each sees the other
+$otherLink = $dash($other, 'dash_link', 'POST', ['code' => $as($aKey, 'generate_invite', 'POST', [])['body']['code']]);
+check($otherLink['status'] === 201, 'a second person links the same shop');
+$mine = $dash($token, 'dash_shop', 'GET', null, $edges + ['link_id' => $linkId])['body']['viewers'] ?? [];
+$theirs = $dash($other, 'dash_shop', 'GET', null, $edges + ['link_id' => (int) ($otherLink['body']['shop']['link_id'] ?? 0)])['body']['viewers'] ?? [];
+check(array_column($mine, 'name') === ['Jane Owner', 'Other'] && $mine[0]['you'] === true && $mine[1]['you'] === false, 'viewers: I see myself first, then the other person');
+check(array_column($theirs, 'name') === ['Other', 'Jane Owner'] && $theirs[0]['you'] === true, 'viewers: they see themselves first, then me');
+check(count($dash($token, 'dash_overview', 'GET', null, $edges)['body']['shops'][0]['viewers'] ?? []) === 2, 'viewers: the overview shows both too');
+check(!str_contains(json_encode($mine), "other-$suffix@"), 'viewers: the other person\'s whole email is never sent');
+$dash($other, 'dash_unlink', 'POST', ['link_id' => (int) ($otherLink['body']['shop']['link_id'] ?? 0)]);
+check(count($dash($token, 'dash_shop', 'GET', null, $edges + ['link_id' => $linkId])['body']['viewers'] ?? []) === 1, 'viewers: once they unlink, only me again');
 
 // ---- the license ends ---------------------------------------------------------------------------------------------------
 $licenses([$aMain => $expired, $bMain => $expired]);

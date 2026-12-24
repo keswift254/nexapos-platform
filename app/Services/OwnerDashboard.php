@@ -354,6 +354,73 @@ final class OwnerDashboard
 
     // ---- helpers ----------------------------------------------------------------------------------------------------
 
+    /** A device is online while it checked in this recently (the apps sync every 2 minutes; the admin dashboard uses 5). */
+    public const ONLINE_SECONDS = 300;
+
+    /**
+     * Is the shop online: its tills and phones (not removed, not the owner dashboard) with when each last talked to the
+     * server. The shop is online while any of them checked in within ONLINE_SECONDS. Seconds are counted by the database
+     * clock (last_seen_at is written as UTC_TIMESTAMP()), so no time zone can get in the way.
+     *
+     * @return array{online:bool,onlineCount:int,deviceCount:int,lastSeenSecondsAgo:?int,devices:list<array<string,mixed>>}
+     */
+    public function presence(int $shopId): array
+    {
+        $stmt = $this->pdo->prepare("SELECT device_label, is_owner, channel,
+                TIMESTAMPDIFF(SECOND, last_seen_at, UTC_TIMESTAMP()) AS ago
+            FROM clients
+            WHERE shop_id = ? AND status <> 'disabled' AND channel <> 'dashboard'
+            ORDER BY is_owner DESC, id");
+        $stmt->execute([$shopId]);
+        $devices = [];
+        $online = 0;
+        $newest = null;
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $ago = $row['ago'] === null ? null : max(0, (int) $row['ago']);
+            $isOnline = $ago !== null && $ago <= self::ONLINE_SECONDS;
+            $online += $isOnline ? 1 : 0;
+            if ($ago !== null && ($newest === null || $ago < $newest)) {
+                $newest = $ago;
+            }
+            $devices[] = [
+                'label' => (string) ($row['device_label'] ?? '') !== '' ? (string) $row['device_label'] : 'Device',
+                'primary' => (bool) $row['is_owner'],
+                'kind' => (string) $row['channel'],
+                'online' => $isOnline,
+                'lastSeenSecondsAgo' => $ago,
+            ];
+        }
+        return ['online' => $online > 0, 'onlineCount' => $online, 'deviceCount' => count($devices), 'lastSeenSecondsAgo' => $newest, 'devices' => $devices];
+    }
+
+    /**
+     * Everyone who can see this shop on the dashboard (owner: "if I link a shop and another person links the same shop
+     * we can see each other"): each account with a working link - not removed in the app - by name and a part of the
+     * email ("j•••@gmail.com", as the app's device list shows it), the viewer first, then in the order they linked.
+     *
+     * @return list<array{name:string,email:string,you:bool,linkedAt:string}>
+     */
+    public function viewers(int $shopId, int $viewerAccountId): array
+    {
+        $stmt = $this->pdo->prepare("SELECT a.id, a.name, a.email, l.created_at
+            FROM dashboard_links l
+            JOIN clients c ON c.id = l.client_id
+            JOIN dashboard_accounts a ON a.id = l.account_id
+            WHERE l.shop_id = ? AND c.status <> 'disabled' AND c.shop_id = l.shop_id
+            ORDER BY (a.id = ?) DESC, l.created_at, l.id");
+        $stmt->execute([$shopId, $viewerAccountId]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $out[] = [
+                'name' => (string) $row['name'],
+                'email' => self::maskedEmail((string) $row['email']),
+                'you' => (int) $row['id'] === $viewerAccountId,
+                'linkedAt' => (string) $row['created_at'],
+            ];
+        }
+        return $out;
+    }
+
     public static function publicAccount(array $account): array
     {
         return ['email' => (string) $account['email'], 'name' => (string) $account['name']];

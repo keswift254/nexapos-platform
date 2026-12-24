@@ -2585,6 +2585,8 @@ if (str_starts_with($action, 'dash_')) {
                     $entry['name'] = $shop['name'];
                     $entry['status'] = 'ok';
                     $entry['periods'] = LiteReport::days($pdo, $shop['shop_id'], $bounds, $dates);
+                    $entry['presence'] = $dashboard->presence($shop['shop_id']);
+                    $entry['viewers'] = $dashboard->viewers($shop['shop_id'], $dashAccountId);
                 } catch (DashboardRefusal $why) {
                     $entry['status'] = $why->reason;
                     $entry['message'] = $why->getMessage();
@@ -2598,7 +2600,17 @@ if (str_starts_with($action, 'dash_')) {
             $dashWant('GET');
             [$bounds, $dates] = $dashPeriods(120);
             $shop = $dashboard->shopFor($dashAccountId, (int) ($_GET['link_id'] ?? 0));
-            jsonResponse(['success' => true, 'server_time' => gmdate('Y-m-d\TH:i:s\Z'), 'shop' => $shop] + DashboardReport::shop($pdo, $shop['shop_id'], $bounds, $dates));
+            jsonResponse(['success' => true, 'server_time' => gmdate('Y-m-d\TH:i:s\Z'), 'shop' => $shop, 'presence' => $dashboard->presence($shop['shop_id']), 'viewers' => $dashboard->viewers($shop['shop_id'], $dashAccountId), 'business' => DashboardReport::business($pdo, $shop['shop_id'])] + DashboardReport::shop($pdo, $shop['shop_id'], $bounds, $dates));
+        }
+        // One sale's receipt (the lists link to it): to view, print, save or share.
+        if ($action === 'dash_receipt') {
+            $dashWant('GET');
+            $shop = $dashboard->shopFor($dashAccountId, (int) ($_GET['link_id'] ?? 0));
+            $found = DashboardReport::receipt($pdo, $shop['shop_id'], (string) ($_GET['sale_id'] ?? ''));
+            if ($found === null) {
+                jsonResponse(['success' => false, 'reason' => 'not_found', 'message' => 'That sale was not found in this shop.'], 404);
+            }
+            jsonResponse(['success' => true, 'shop' => $shop] + $found);
         }
         if ($action === 'dash_stock') {
             $dashWant('GET');

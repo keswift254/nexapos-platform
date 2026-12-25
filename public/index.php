@@ -1994,6 +1994,22 @@ if ($action === 'generate_invite' && $method === 'POST') {
     jsonResponse(['success' => true, 'code' => $code, 'expires_at' => $expiresAt->fetchColumn()]);
 }
 
+// The shop's owner dashboard code (2026-12-25, app 2.1.27): the primary device makes it and the owner types it on
+// nexapos.cc/dashboard/ to link the shop. It never expires but links one dashboard, once; a new one cancels the unused
+// one. GET says whether one is waiting (the code itself is shown only when made: only its hash is kept).
+if ($action === 'dashboard_link_code' && ($method === 'GET' || $method === 'POST')) {
+    $client = Auth::requireClient($pdo);
+    if (!(bool) $client['is_owner']) {
+        jsonResponse(['success' => false, 'message' => 'Only the shop\'s main device can make the owner dashboard code.'], 403);
+    }
+    $platformConfig = require __DIR__ . '/../config/platform.php';
+    $linkCodes = new OwnerDashboard($pdo, $platformConfig);
+    if ($method === 'GET') {
+        jsonResponse(['success' => true] + $linkCodes->linkCodeStatus((int) $client['shop_id']));
+    }
+    jsonResponse(['success' => true] + $linkCodes->makeLinkCode((int) $client['shop_id'], (int) $client['id']));
+}
+
 /**
  * Lets the owner see every device currently in their shop, so they have
  * something concrete to revoke_device against. Owner-only, same

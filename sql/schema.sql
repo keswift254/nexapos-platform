@@ -537,3 +537,16 @@ CREATE TABLE IF NOT EXISTS dashboard_links (
     UNIQUE INDEX uq_dashboard_links_shop (account_id, shop_id),
     UNIQUE INDEX uq_dashboard_links_client (client_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- The owner dashboard code the shop's primary device makes: never expires, links one dashboard once; only its hash kept.
+CREATE TABLE IF NOT EXISTS dashboard_link_codes (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    shop_id INT NOT NULL,
+    code_hash CHAR(64) NOT NULL,
+    made_by_client_id INT NULL,
+    created_at DATETIME NOT NULL,
+    used_at DATETIME NULL,
+    used_by_account_id INT NULL,
+    UNIQUE INDEX uq_dashboard_link_codes_hash (code_hash),
+    INDEX idx_dashboard_link_codes_shop (shop_id, used_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

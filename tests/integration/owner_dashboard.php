@@ -317,6 +317,47 @@ check($dash($token, 'dash_unlink', 'POST', ['link_id' => $linkId])['status'] ===
 check($pdo->query("SELECT status FROM clients WHERE id = $newMember")->fetchColumn() === 'disabled', 'unlinking takes the member out of the shop\'s devices');
 check($dash($token, 'dash_me')['body']['shops'] === [], 'no shops left');
 
+// ---- the owner dashboard code: made once on the primary device, never expires, links once (2026-12-25) -------------------
+$unusedCodes = static fn (int $shop): int => (int) $pdo->query("SELECT COUNT(*) FROM dashboard_link_codes WHERE shop_id = $shop AND used_at IS NULL")->fetchColumn();
+$pdo->exec("DELETE FROM dashboard_link_codes WHERE shop_id IN ($shopA, $shopB)");
+$status0 = $as($aKey, 'dashboard_link_code');
+check($status0['status'] === 200 && $status0['body']['waiting'] === false && $status0['body']['last_used_at'] === null, 'dashboard code: none yet');
+$dc1 = (string) ($as($aKey, 'dashboard_link_code', 'POST', [])['body']['code'] ?? '');
+check(preg_match('/^[23456789A-HJ-NP-Z]{8}$/', $dc1) === 1, 'dashboard code: the primary device makes one (8 letters and numbers)');
+check($unusedCodes($shopA) === 1 && (int) $pdo->query('SELECT COUNT(*) FROM dashboard_link_codes WHERE code_hash = ' . $pdo->quote($dc1))->fetchColumn() === 0, 'dashboard code: only its hash is kept');
+$status1 = $as($aKey, 'dashboard_link_code')['body'];
+check($status1['waiting'] === true && is_string($status1['made_at']) && !isset($status1['code']), 'dashboard code: the app is told one is waiting, never the code again');
+$dc2 = (string) $as($aKey, 'dashboard_link_code', 'POST', [])['body']['code'];
+check($dc2 !== $dc1 && $unusedCodes($shopA) === 1, 'dashboard code: a new one cancels the unused one');
+check($dash($token, 'dash_link', 'POST', ['code' => $dc1])['body']['reason'] === 'bad_code', 'dashboard code: the cancelled one does not link');
+// No time limit: a code made 400 days ago still works.
+$pdo->exec("UPDATE dashboard_link_codes SET created_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 400 DAY) WHERE shop_id = $shopA AND used_at IS NULL");
+// No paid license: refused, and the code is kept.
+$bdc = (string) $as($bKey, 'dashboard_link_code', 'POST', [])['body']['code'];
+$bRefused = $dash($token, 'dash_link', 'POST', ['code' => $bdc]);
+check($bRefused['status'] === 402 && str_contains((string) $bRefused['body']['message'], 'the same code still works') && $unusedCodes($shopB) === 1, 'dashboard code: a shop without a paid license is refused and keeps its code');
+$viaCode = $dash($token, 'dash_link', 'POST', ['code' => strtolower(substr($dc2, 0, 4) . '-' . substr($dc2, 4))]);
+check($viaCode['status'] === 201 && ($viaCode['body']['shop']['name'] ?? '') === 'Mama Mboga Kisii', 'dashboard code: a code made 400 days ago links the shop');
+$accountId = (int) $pdo->query('SELECT id FROM dashboard_accounts WHERE email = ' . $pdo->quote($email))->fetchColumn();
+check($unusedCodes($shopA) === 0 && (int) $pdo->query("SELECT used_by_account_id FROM dashboard_link_codes WHERE shop_id = $shopA AND used_at IS NOT NULL")->fetchColumn() === $accountId, 'dashboard code: used up, by this account');
+$status2 = $as($aKey, 'dashboard_link_code')['body'];
+check($status2['waiting'] === false && is_string($status2['last_used_at']), 'dashboard code: the app sees it was used');
+$reusedOther = $dash($other, 'dash_link', 'POST', ['code' => $dc2]);
+check($reusedOther['status'] === 422 && $reusedOther['body']['reason'] === 'bad_code', 'dashboard code: once used it never links again, not even for another account');
+check($dash($token, 'dash_link', 'POST', ['code' => $dc2])['body']['reason'] === 'bad_code', 'dashboard code: nor for the same account');
+// Only the primary device makes one; a dashboard member never can.
+$joiner = "dash-a-join-$suffix";
+$joinKey = $register($joiner);
+$joined = $as($joinKey, 'join_shop', 'POST', ['invite_code' => $as($aKey, 'generate_invite', 'POST', [])['body']['code']]);
+check($joined['status'] === 200 && $shopOf($joiner) === $shopA, 'a second till joins shop A');
+$notMain = $as($joinKey, 'dashboard_link_code', 'POST', []);
+check($notMain['status'] === 403 && $unusedCodes($shopA) === 0, 'dashboard code: a joined till cannot make one');
+check($as($joinKey, 'dashboard_link_code')['status'] === 403, 'dashboard code: nor ask about it');
+check(call($baseUrl, 'dashboard_link_code', 'POST', [])['status'] === 401, 'dashboard code: no device key, no code');
+$dash($token, 'dash_unlink', 'POST', ['link_id' => (int) $viaCode['body']['shop']['link_id']]);
+$as($aKey, 'revoke_device', 'POST', ['client_id' => (int) $pdo->query('SELECT id FROM clients WHERE device_id = ' . $pdo->quote($joiner))->fetchColumn()]);
+check($dash($token, 'dash_me')['body']['shops'] === [], 'no shops left again');
+
 // ---- sessions, a forgotten password, the limits -------------------------------------------------------------------------
 check($dash($token2, 'dash_sign_out', 'POST', [])['status'] === 200 && $dash($token2, 'dash_me')['status'] === 401, 'signing out ends that session');
 check($dash($token, 'dash_me')['status'] === 200, 'the other session goes on');

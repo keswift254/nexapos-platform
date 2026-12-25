@@ -39,6 +39,9 @@ final class OwnerDashboard
     public const LOCK_MINUTES = 15;
     public const MAX_LINKS = 50;
     public const KNOWN_DAYS = 30;
+    /** The owner dashboard code a shop's primary device makes: the invite code's letters, but no time limit, once. */
+    private const LINK_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    private const NO_CODE = 'That code is not right, or it has already been used. On the shop\'s main device open Settings > Sync & Invites > Owner dashboard code and make a code: it never expires and works once.';
 
     /** kind => [per address, per email, minutes] */
     private const LIMITS = [
@@ -219,8 +222,9 @@ final class OwnerDashboard
     }
 
     /**
-     * Links the shop whose invite code this is. The code is used up only when the link is made: a shop that is already
-     * linked or has no paid license keeps its code.
+     * Links the shop whose code this is: its owner dashboard code (made on the shop's primary device; no time limit,
+     * works once) or, as before, an invite code (15 minutes, once). The code is used up only when the link is made: a
+     * shop that is already linked or has no paid license keeps its code.
      *
      * @return array<string,mixed> the new link, as links() gives it
      */
@@ -233,14 +237,23 @@ final class OwnerDashboard
         }
         if (!preg_match('/^[23456789A-HJ-NP-Z]{8}$/', $code)) {
             $this->note('link', $ip, $email);
-            throw new DashboardRefusal('That code is not right. It has 8 letters and numbers: make one on the shop\'s primary device in Settings > Sync & Invites > Invite a device.', 422, 'bad_code');
+            throw new DashboardRefusal('That code is not right. It has 8 letters and numbers: on the shop\'s main device open Settings > Sync & Invites > Owner dashboard code and make one.', 422, 'bad_code');
         }
-        $peek = $this->pdo->prepare('SELECT shop_id FROM shop_invites WHERE code = ? AND used_at IS NULL AND expires_at > UTC_TIMESTAMP()');
-        $peek->execute([$code]);
-        $shopId = (int) $peek->fetchColumn();
+        $linkCodeId = 0;
+        $peek = $this->pdo->prepare('SELECT id, shop_id FROM dashboard_link_codes WHERE code_hash = ? AND used_at IS NULL');
+        $peek->execute([self::linkCodeHash($code)]);
+        $found = $peek->fetch(PDO::FETCH_ASSOC);
+        if (is_array($found)) {
+            $linkCodeId = (int) $found['id'];
+            $shopId = (int) $found['shop_id'];
+        } else {
+            $peek = $this->pdo->prepare('SELECT shop_id FROM shop_invites WHERE code = ? AND used_at IS NULL AND expires_at > UTC_TIMESTAMP()');
+            $peek->execute([$code]);
+            $shopId = (int) $peek->fetchColumn();
+        }
         if ($shopId <= 0) {
             $this->note('link', $ip, $email);
-            throw new DashboardRefusal('That code is wrong or has expired (a code works for 15 minutes, once). Make a new one on the shop\'s primary device in Settings > Sync & Invites > Invite a device.', 422, 'bad_code');
+            throw new DashboardRefusal(self::NO_CODE, 422, 'bad_code');
         }
         foreach ($this->links((int) $account['id']) as $existing) {
             if ($existing['shop_id'] === $shopId && !$existing['removed']) {
@@ -261,16 +274,21 @@ final class OwnerDashboard
         $state = $this->pdo->prepare('SELECT license_verified_state FROM shops WHERE id = ?');
         $state->execute([$shopId]);
         if ($state->fetchColumn() !== 'active') {
-            throw new DashboardRefusal('The dashboard is for shops with a paid NexaPOS license. This shop has none (a free trial does not count): buy or renew a license in the app\'s My License, then try again (the same code works for 15 minutes).', 402, 'license_required');
+            throw new DashboardRefusal('The dashboard is for shops with a paid NexaPOS license. This shop has none (a free trial does not count): buy or renew a license in the app\'s My License, then try again (' . ($linkCodeId > 0 ? 'the same code still works' : 'the same code works for 15 minutes') . ').', 402, 'license_required');
         }
 
         $this->pdo->beginTransaction();
         try {
-            $claim = $this->pdo->prepare('UPDATE shop_invites SET used_at = UTC_TIMESTAMP() WHERE code = ? AND shop_id = ? AND used_at IS NULL AND expires_at > UTC_TIMESTAMP()');
-            $claim->execute([$code, $shopId]);
+            if ($linkCodeId > 0) {
+                $claim = $this->pdo->prepare('UPDATE dashboard_link_codes SET used_at = UTC_TIMESTAMP(), used_by_account_id = ? WHERE id = ? AND shop_id = ? AND used_at IS NULL');
+                $claim->execute([$account['id'], $linkCodeId, $shopId]);
+            } else {
+                $claim = $this->pdo->prepare('UPDATE shop_invites SET used_at = UTC_TIMESTAMP() WHERE code = ? AND shop_id = ? AND used_at IS NULL AND expires_at > UTC_TIMESTAMP()');
+                $claim->execute([$code, $shopId]);
+            }
             if ($claim->rowCount() !== 1) {
                 $this->pdo->rollBack();
-                throw new DashboardRefusal('That code has just been used or has expired. Make a new one on the shop\'s primary device.', 422, 'bad_code');
+                throw new DashboardRefusal(self::NO_CODE, 422, 'bad_code');
             }
             // An old link to this shop whose member was revoked in the app makes way for the new one.
             $this->pdo->prepare('DELETE FROM dashboard_links WHERE account_id = ? AND shop_id = ?')->execute([$account['id'], $shopId]);
@@ -299,6 +317,76 @@ final class OwnerDashboard
             }
         }
         throw new \RuntimeException('The new dashboard link was not found.');
+    }
+
+    // ---- the shop's owner dashboard code ---------------------------------------------------------------------------
+
+    /**
+     * Makes the shop's owner dashboard code (asked by the shop's primary device): it never expires and links one
+     * dashboard, once. A shop has at most one unused code: making a new one cancels the one before. Only a hash of it is
+     * kept, so it is shown once, when it is made.
+     *
+     * @return array{code:string,made_at:string}
+     */
+    public function makeLinkCode(int $shopId, int $clientId): array
+    {
+        $this->pdo->beginTransaction();
+        try {
+            // One at a time per shop, so two taps never leave two unused codes.
+            $this->pdo->prepare('SELECT id FROM shops WHERE id = ? FOR UPDATE')->execute([$shopId]);
+            $this->pdo->prepare('DELETE FROM dashboard_link_codes WHERE shop_id = ? AND used_at IS NULL')->execute([$shopId]);
+            $code = '';
+            for ($try = 0; $try < 5 && $code === ''; $try++) {
+                $candidate = '';
+                for ($i = 0; $i < 8; $i++) {
+                    $candidate .= self::LINK_CODE_ALPHABET[random_int(0, strlen(self::LINK_CODE_ALPHABET) - 1)];
+                }
+                $taken = $this->pdo->prepare('SELECT (SELECT COUNT(*) FROM dashboard_link_codes WHERE code_hash = ?) + (SELECT COUNT(*) FROM shop_invites WHERE code = ?)');
+                $taken->execute([self::linkCodeHash($candidate), $candidate]);
+                if ((int) $taken->fetchColumn() === 0) {
+                    $code = $candidate;
+                }
+            }
+            if ($code === '') {
+                throw new \RuntimeException('Could not make a unique owner dashboard code.');
+            }
+            $this->pdo->prepare('INSERT INTO dashboard_link_codes (shop_id, code_hash, made_by_client_id, created_at) VALUES (?, ?, ?, UTC_TIMESTAMP())')
+                ->execute([$shopId, self::linkCodeHash($code), $clientId]);
+            $madeAt = (string) $this->pdo->query('SELECT UTC_TIMESTAMP()')->fetchColumn();
+            $this->pdo->commit();
+        } catch (\Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+        return ['code' => $code, 'made_at' => $madeAt];
+    }
+
+    /**
+     * Whether the shop has an unused owner dashboard code (not the code itself: only its hash is kept), and when the
+     * last one was used.
+     *
+     * @return array{waiting:bool,made_at:?string,last_used_at:?string}
+     */
+    public function linkCodeStatus(int $shopId): array
+    {
+        $waiting = $this->pdo->prepare('SELECT MAX(created_at) FROM dashboard_link_codes WHERE shop_id = ? AND used_at IS NULL');
+        $waiting->execute([$shopId]);
+        $madeAt = $waiting->fetchColumn();
+        $used = $this->pdo->prepare('SELECT MAX(used_at) FROM dashboard_link_codes WHERE shop_id = ? AND used_at IS NOT NULL');
+        $used->execute([$shopId]);
+        $usedAt = $used->fetchColumn();
+        return [
+            'waiting' => $madeAt !== null && $madeAt !== false,
+            'made_at' => ($madeAt === null || $madeAt === false) ? null : (string) $madeAt,
+            'last_used_at' => ($usedAt === null || $usedAt === false) ? null : (string) $usedAt,
+        ];
+    }
+
+    private static function linkCodeHash(string $code): string
+    {
+        return hash('sha256', 'dashboard-link|' . $code);
     }
 
     /** Takes a shop off the dashboard; its 'dashboard' member leaves the shop's device list too. */

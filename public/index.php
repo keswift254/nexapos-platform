@@ -23,6 +23,8 @@ use Platform\Services\LiteReport;
 use Platform\Services\DashboardReport;
 use Platform\Services\DashboardRefusal;
 use Platform\Services\OwnerDashboard;
+use Platform\Services\ShopSignin;
+use Platform\Services\ShopSigninRefusal;
 use Platform\Services\LiteSale;
 use Platform\Services\SyncGuard;
 use Platform\Services\SyncGuardViolation;
@@ -2085,6 +2087,104 @@ if ($action === 'transfer_primary_device' && $method === 'POST') {
         throw $e;
     }
     jsonResponse(['success' => true]);
+}
+
+// Sign in on a new device with the shop's email and authenticator code (2026-12-30, app 2.1.28) - see ShopSignin.
+// shop_signin: the primary device turns it on (POST {email, secret, code}), off (POST {enabled:false}) or asks (GET).
+if ($action === 'shop_signin' && ($method === 'GET' || $method === 'POST')) {
+    $client = Auth::requireClient($pdo);
+    if (!(bool) $client['is_owner'] || $client['channel'] !== 'native') {
+        jsonResponse(['success' => false, 'message' => 'Only the shop\'s main device can turn on signing in from new devices.'], 403);
+    }
+    $signin = new ShopSignin($pdo);
+    if ($method === 'GET') {
+        jsonResponse(['success' => true] + $signin->status((int) $client['shop_id']));
+    }
+    $body = requestBody();
+    if (($body['enabled'] ?? true) === false) {
+        $signin->turnOff((int) $client['shop_id']);
+        jsonResponse(['success' => true] + $signin->status((int) $client['shop_id']));
+    }
+    try {
+        $status = $signin->turnOn((int) $client['shop_id'], (int) $client['id'], (string) ($body['email'] ?? ''),
+            (string) ($body['secret'] ?? ''), (string) ($body['code'] ?? ''));
+    } catch (ShopSigninRefusal $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], $e->status);
+    }
+    jsonResponse(['success' => true] + $status);
+}
+
+// A newly registered device signs in to its shop: like join_shop with an invite code, plus (installed apps only) a
+// one-time grant to become the primary device. The same answer for an unknown email as for a wrong code.
+if ($action === 'shop_signin_join' && $method === 'POST') {
+    $client = Auth::requireClient($pdo);
+    $body = requestBody();
+    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+    // The same rule as join_shop: a device whose shop has other devices cannot move (see there).
+    $coTenants = $pdo->prepare('SELECT COUNT(*) FROM clients WHERE shop_id = ?');
+    $coTenants->execute([$client['shop_id']]);
+    if ((int) $coTenants->fetchColumn() > 1) {
+        jsonResponse(['success' => false, 'message' => 'This device already belongs to a shop with other devices.'], 409);
+    }
+    $signin = new ShopSignin($pdo);
+    try {
+        $found = $signin->findShop((string) ($body['email'] ?? ''), (string) ($body['code'] ?? ''), $ip, (int) $client['id']);
+    } catch (ShopSigninRefusal $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], $e->status);
+    }
+    if ($found === null) {
+        jsonResponse(['success' => false, 'message' => 'The email or authenticator code is wrong. A code works only once: if you have just used it, wait for the next one.'], 422);
+    }
+    $shopId = (int) $found['shop_id'];
+    if ($shopId === (int) $client['shop_id']) {
+        jsonResponse(['success' => false, 'message' => 'This device is already in that shop.'], 422);
+    }
+    // The free trial is for one device (as for an invite code). Asked before the transaction: it may call the license server.
+    $target = $pdo->prepare('SELECT id AS shop_id, license_verified_state, license_verified_at FROM shops WHERE id = ?');
+    $target->execute([$shopId]);
+    $targetShop = $target->fetch(PDO::FETCH_ASSOC);
+    if (!$targetShop) {
+        jsonResponse(['success' => false, 'message' => 'The email or authenticator code is wrong.'], 422);
+    }
+    refuseDuringTrial($pdo, $platformConfig, $targetShop, 'devices');
+    $token = null;
+    $pdo->beginTransaction();
+    try {
+        if (!$signin->spend($shopId, (int) $found['step'])) {
+            $pdo->rollBack();
+            jsonResponse(['success' => false, 'message' => 'That code has just been used. Wait for the next code and try again.'], 422);
+        }
+        $pdo->prepare('UPDATE clients SET shop_id = ?, is_owner = 0 WHERE id = ?')->execute([$shopId, $client['id']]);
+        if ($client['channel'] === 'native') {
+            $token = $signin->grant($shopId, (int) $client['id']);
+        }
+        $pdo->commit();
+    } catch (\Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
+    jsonResponse([
+        'success' => true,
+        'shop_id' => $shopId,
+        'primary_token' => $token,
+        'grant_hours' => ShopSignin::GRANT_HOURS,
+        'primary' => $signin->primaryOf($shopId, (int) $client['id']),
+    ]);
+}
+
+// The signed-in device becomes the primary device with its grant; the former primary device leaves the shop.
+if ($action === 'shop_signin_take_primary' && $method === 'POST') {
+    $client = Auth::requireClient($pdo);
+    try {
+        $removed = (new ShopSignin($pdo))->takePrimary($client, (string) (requestBody()['token'] ?? ''));
+    } catch (ShopSigninRefusal $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], $e->status);
+    }
+    // A device left the shop (see retireShopLanKey).
+    retireShopLanKey($pdo, (int) $client['shop_id']);
+    jsonResponse(['success' => true, 'removed' => $removed]);
 }
 
 /**

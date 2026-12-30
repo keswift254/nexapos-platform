@@ -3,3 +3,4 @@ config/platform.local.php
 storage/logs/*
 !storage/logs/.gitkeep
 config/daraja_vault.key
+config/shop_signin.key

@@ -84,14 +84,31 @@ $none = $inbox('payment_inbox_sources', 'GET', null, $tillAuth);
 check($none['status'] === 200 && $none['body']['phones'] === [] && $none['body']['max_phones'] === 5, 'A new shop should have no phones: ' . $none['raw']);
 check($addPhone([], $people['admin']['id'], $people['admin']['password'])['status'] === 401, 'A phone was set up with no device key.');
 
+// (security check 2026-12-30) only the shop's MAIN device sets a phone up or removes one: another device of the shop is
+// refused even with an administrator's right password - before the password is looked at, so nothing is counted either.
+$inboxJoined = register($baseUrl, 'inbox-joined-pc');
+$joinedAuth = ['Authorization: Bearer ' . $inboxJoined['body']['api_key']];
+$joinedInvite = request($baseUrl, 'generate_invite', 'POST', [], $ownerAuth);
+check(request($baseUrl, 'join_shop', 'POST', ['invite_code' => $joinedInvite['body']['code'] ?? ''], $joinedAuth)['status'] === 200, 'A second till could not join the payment inbox shop.');
+$notMain = ['the lite till' => $tillAuth, 'a joined till' => $joinedAuth];
+foreach ($notMain as $who => $headers) {
+    $no = $addPhone($headers, $people['admin']['id'], $people['admin']['password']);
+    check($no['status'] === 403 && $no['body']['reason'] === 'not_main_device' && str_contains((string) $no['body']['message'], "shop's main device")
+        && str_contains((string) $no['body']['message'], 'M-Pesa messages from this phone'), "$who set a phone up with an administrator's right password: " . $no['raw']);
+    $no = $addPhone($headers, $people['admin']['id'], 'not-the-password');
+    check($no['status'] === 403 && $no['body']['reason'] === 'not_main_device', "$who could try an administrator's password: " . $no['raw']);
+}
+check((int) $pdo->query('SELECT COUNT(*) FROM payment_inbox_auth_failures')->fetchColumn() === 0, 'A password sent by a device that is not the main one was looked at.');
+check((int) $pdo->query('SELECT COUNT(*) FROM payment_inbox_sources')->fetchColumn() === 0, 'A device that is not the main one left a phone behind.');
+
 foreach (['cashier', 'manager', 'gone', 'off'] as $name) {
-    $no = $addPhone($tillAuth, $people[$name]['id'], $people[$name]['password']);
+    $no = $addPhone($ownerAuth, $people[$name]['id'], $people[$name]['password']);
     check($no['status'] === 403 && $no['body']['reason'] === 'not_admin', "$name set a phone up with their own (right) password: " . $no['raw']);
 }
-$no = $addPhone($tillAuth, $stranger['id'], $stranger['password']);
+$no = $addPhone($ownerAuth, $stranger['id'], $stranger['password']);
 check($no['status'] === 403 && $no['body']['reason'] === 'not_admin', "Another shop's administrator set a phone up here: " . $no['raw']);
 foreach (['', 'not-an-id', '10000000-0000-4000-8000-0000000000ff'] as $unknown) {
-    $no = $addPhone($tillAuth, $unknown, 'whatever');
+    $no = $addPhone($ownerAuth, $unknown, 'whatever');
     check($no['status'] === 403 && $no['body']['reason'] === 'not_admin', 'An unknown person set a phone up: ' . $no['raw']);
 }
 check((int) $pdo->query('SELECT COUNT(*) FROM payment_inbox_auth_failures')->fetchColumn() === 0, 'Someone who is not an administrator must not count as a wrong password.');
@@ -99,22 +116,23 @@ check((int) $pdo->query('SELECT COUNT(*) FROM payment_inbox_sources')->fetchColu
 
 // wrong passwords: refused, counted, and after five the shop has to wait - even with the right one
 foreach (['', 'owner-pass1', 'Owner-Pass1 ', 'Cashier-Pass4', 'x'] as $i => $wrong) {
-    $no = $addPhone($tillAuth, $people['admin']['id'], $wrong);
+    $no = $addPhone($ownerAuth, $people['admin']['id'], $wrong);
     check($no['status'] === 403 && $no['body']['reason'] === 'wrong_password', "Wrong password #$i was not refused as one: " . $no['raw']);
 }
-$locked = $addPhone($tillAuth, $people['admin']['id'], $people['admin']['password']);
+$locked = $addPhone($ownerAuth, $people['admin']['id'], $people['admin']['password']);
 check($locked['status'] === 429 && $locked['body']['reason'] === 'locked', 'Five wrong passwords did not lock the shop out: ' . $locked['raw']);
-check($addPhone($ownerAuth, $people['admin2b']['id'], $people['admin2b']['password'])['status'] === 429, 'The lock must hold for every device and administrator of the shop.');
+check($addPhone($ownerAuth, $people['admin2b']['id'], $people['admin2b']['password'])['status'] === 429, 'The lock must hold for every administrator of the shop.');
 // the other shop is not locked by this shop's mistakes
 $elsewhere = $addPhone($otherAuth, $stranger['id'], $stranger['password'], "Stranger's phone");
 check($elsewhere['status'] === 201, "Another shop was locked out by this shop's wrong passwords: " . $elsewhere['raw']);
 // ten minutes later
 $pdo->exec('UPDATE payment_inbox_auth_failures SET failed_at = UTC_TIMESTAMP() - INTERVAL 11 MINUTE');
-$added = $addPhone($tillAuth, $people['admin']['id'], $people['admin']['password'], "  Mama's\n iPhone  ");
+$added = $addPhone($ownerAuth, $people['admin']['id'], $people['admin']['password'], "  Mama's\n iPhone  ");
 check($added['status'] === 201 && preg_match('/^npk_[a-f0-9]{48}$/', (string) ($added['body']['key'] ?? '')) === 1, 'The administrator could not set a phone up after the wait: ' . $added['raw']);
 $phoneKey = $added['body']['key'];
 $phoneId = $added['body']['phone']['id'];
 check($added['body']['phone']['label'] === "Mama's iPhone" && $added['body']['phone']['added_by'] === 'admin' && $added['body']['phone']['last_message_at'] === null, 'The new phone is not described right: ' . $added['raw']);
+check(($added['body']['owner_emailed'] ?? null) === 0, 'A shop with no owner email on record was said to be emailed: ' . $added['raw']);
 check((int) $pdo->query('SELECT COUNT(*) FROM payment_inbox_auth_failures WHERE shop_id = ' . $inboxShopId)->fetchColumn() === 0, 'The right password should clear the earlier wrong ones.');
 $stored = $pdo->query('SELECT * FROM payment_inbox_sources WHERE id = ' . (int) $phoneId)->fetch(PDO::FETCH_ASSOC);
 check($stored['token_hash'] === hash('sha256', $phoneKey) && !str_contains(json_encode($stored), $phoneKey), "Only the hash of a phone's key may be stored.");
@@ -126,10 +144,10 @@ check($inbox('payment_inbox_sources', 'GET', null, $otherAuth)['body']['phones']
 $second = $addPhone($ownerAuth, $people['admin2b']['id'], $people['admin2b']['password'], '   ');
 check($second['status'] === 201 && $second['body']['phone']['label'] === 'Phone' && $second['body']['phone']['added_by'] === 'admin2b', 'An administrator with an app-made password hash could not set a phone up: ' . $second['raw']);
 check($second['body']['key'] !== $phoneKey, 'Two phones were given the same key.');
-$long = $addPhone($tillAuth, $people['admin']['id'], $people['admin']['password'], str_repeat('L', 100));
+$long = $addPhone($ownerAuth, $people['admin']['id'], $people['admin']['password'], str_repeat('L', 100));
 check($long['status'] === 201 && mb_strlen($long['body']['phone']['label']) === 60, 'A long label should be cut to 60 characters.');
-check($addPhone($tillAuth, $people['admin']['id'], $people['admin']['password'])['status'] === 201 && $addPhone($tillAuth, $people['admin']['id'], $people['admin']['password'])['status'] === 201, 'A fourth and fifth phone were refused.');
-$sixth = $addPhone($tillAuth, $people['admin']['id'], $people['admin']['password']);
+check($addPhone($ownerAuth, $people['admin']['id'], $people['admin']['password'])['status'] === 201 && $addPhone($ownerAuth, $people['admin']['id'], $people['admin']['password'])['status'] === 201, 'A fourth and fifth phone were refused.');
+$sixth = $addPhone($ownerAuth, $people['admin']['id'], $people['admin']['password']);
 check($sixth['status'] === 409 && $sixth['body']['reason'] === 'too_many', 'A sixth phone was set up: ' . $sixth['raw']);
 
 // a person who stops being an administrator can no longer do it (the newest version of them counts)
@@ -457,21 +475,26 @@ check($inbox('payment_inbox_check', 'GET', null, $tillAuth, ['code' => 'TYP3DCOD
 $remove = static fn (array $headers, $id, string $who, string $password) => $inbox('payment_inbox_remove_source', 'POST', ['phone_id' => $id, 'user_id' => $who, 'password' => $password], $headers);
 $forgetWrongPasswords();
 check($remove([], $phoneId, $people['admin']['id'], $people['admin']['password'])['status'] === 401, 'A phone was removed with no device key.');
-$no = $remove($tillAuth, $phoneId, $people['cashier']['id'], $people['cashier']['password']);
+foreach ($notMain as $who => $headers) {
+    $no = $remove($headers, $phoneId, $people['admin']['id'], $people['admin']['password']);
+    check($no['status'] === 403 && $no['body']['reason'] === 'not_main_device', "$who removed a phone: " . $no['raw']);
+}
+check((int) $pdo->query('SELECT COUNT(*) FROM payment_inbox_sources WHERE revoked_at IS NULL AND id = ' . (int) $phoneId)->fetchColumn() === 1, 'A refused removal took the phone away.');
+$no = $remove($ownerAuth, $phoneId, $people['cashier']['id'], $people['cashier']['password']);
 check($no['status'] === 403 && $no['body']['reason'] === 'not_admin', 'A cashier removed a phone: ' . $no['raw']);
-$no = $remove($tillAuth, $phoneId, $people['admin']['id'], 'nope');
+$no = $remove($ownerAuth, $phoneId, $people['admin']['id'], 'nope');
 check($no['status'] === 403 && $no['body']['reason'] === 'wrong_password', 'A phone was removed with a wrong password: ' . $no['raw']);
 check($remove($otherAuth, $phoneId, $stranger['id'], $stranger['password'])['status'] === 404, "Another shop removed this shop's phone.");
 check($pass($phoneKey, 'STILLWRKS1 Confirmed.You have received Ksh5.00 from S W on 17/11/26 at 10:00 AM')['body']['recorded'] === true, 'The phone stopped working before it was removed.');
-$removed = $remove($tillAuth, $phoneId, $people['admin']['id'], $people['admin']['password']);
+$removed = $remove($ownerAuth, $phoneId, $people['admin']['id'], $people['admin']['password']);
 check($removed['status'] === 200 && !in_array($phoneId, array_column($removed['body']['phones'], 'id'), true) && count($removed['body']['phones']) === 4, 'The phone was not removed: ' . $removed['raw']);
 $dead = $pass($phoneKey, 'AFT3RGONE1 Confirmed.You have received Ksh5.00 from A G on 17/11/26 at 10:01 AM');
 check($dead['status'] === 401 && (int) $pdo->query("SELECT COUNT(*) FROM payment_inbox WHERE mpesa_code = 'AFT3RGONE1'")->fetchColumn() === 0, "A removed phone's key still works: " . $dead['raw']);
-check($remove($tillAuth, $phoneId, $people['admin']['id'], $people['admin']['password'])['status'] === 404, 'A phone was removed twice.');
+check($remove($ownerAuth, $phoneId, $people['admin']['id'], $people['admin']['password'])['status'] === 404, 'A phone was removed twice.');
 // what it passed on before stays, and still says which phone it came from
 $kept = $inbox('payment_inbox_check', 'GET', null, $tillAuth, ['code' => 'STILLWRKS1'])['body']['payment'];
 check($kept !== null && $kept['phone_label'] === "Mama's iPhone", "A removed phone's earlier payments were lost: " . json_encode($kept));
-$newPhone = $addPhone($tillAuth, $people['admin']['id'], $people['admin']['password'], 'New phone');
+$newPhone = $addPhone($ownerAuth, $people['admin']['id'], $people['admin']['password'], 'New phone');
 check($newPhone['status'] === 201, 'A phone could not be set up in the place of the removed one.');
 
 // ---- the nexapos.cc shop (licence server, admin secret only) reads this inbox and uses a code on ONE website order ----
@@ -515,4 +538,4 @@ $removed = $inbox('store_inbox_remove_phone', 'POST', ['shop_id' => $inboxShopId
 check($removed['status'] === 200 && !in_array($ownerPhone['body']['phone']['id'], array_column($removed['body']['phones'], 'id'), true), 'The owner could not remove the phone: ' . $removed['raw']);
 check($pass($ownerPhone['body']['key'], 'WEBSHOP03C Confirmed.You have received Ksh1,000.00 from JOHN DOE 0722000111 on 19/12/26 at 6:20 PM')['status'] !== 200, 'A removed phone could still pass messages on.');
 
-echo "Payment inbox tests passed: phones set up by an administrator only, received payments kept and everything else dropped, a code used on one sale only.\n";
+echo "Payment inbox tests passed: phones set up by an administrator on the main device only, received payments kept and everything else dropped, a code used on one sale only.\n";

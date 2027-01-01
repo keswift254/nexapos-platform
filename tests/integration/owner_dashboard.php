@@ -358,6 +358,81 @@ $dash($token, 'dash_unlink', 'POST', ['link_id' => (int) $viaCode['body']['shop'
 $as($aKey, 'revoke_device', 'POST', ['client_id' => (int) $pdo->query('SELECT id FROM clients WHERE device_id = ' . $pdo->quote($joiner))->fetchColumn()]);
 check($dash($token, 'dash_me')['body']['shops'] === [], 'no shops left again');
 
+// ---- a till phone added on the main device emails the owner (security check 2026-12-30) --------------------------------
+/** The mails the fake SMTP server got after the first [$from] lines: to, subject and body, decoded. */
+$mailsSince = static function (int $from) use ($capture): array {
+    $out = [];
+    foreach (array_slice(is_file($capture) ? file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [], $from) as $line) {
+        $event = json_decode($line, true);
+        if (!is_array($event) || ($event['type'] ?? '') !== 'mail') {
+            continue;
+        }
+        [$head, $body] = explode("\r\n\r\n", $event['data'], 2) + [1 => ''];
+        $subject = preg_match('/^Subject: (.*)$/m', $head, $m) ? trim($m[1]) : ''; // plain ASCII subjects are sent as they are
+        $out[] = ['to' => $event['to'][0] ?? '', 'subject' => $subject, 'body' => (string) base64_decode(str_replace("\r\n", '', $body))];
+    }
+    return $out;
+};
+$captured = static fn (): int => is_file($capture) ? count(file($capture, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES)) : 0;
+$adminId = '20000000-0000-4000-8000-' . bin2hex(random_bytes(6));
+$put($shopA, $aMain, 'users', ['id' => $adminId, 'name' => 'Amina', 'username' => 'amina', 'status' => 'active',
+    'roleId' => Platform\Services\PaymentInbox::ADMIN_ROLE_ID, 'passwordHash' => password_hash('Till-Admin-1', PASSWORD_BCRYPT),
+    'updatedAt' => '2026-12-31T08:00:00.000000Z']);
+// Who hears about it: the owner dashboard account linked to the shop and the shop's sign-in email - not an account whose
+// link was removed in the app.
+$pdo->exec("DELETE FROM dashboard_links WHERE shop_id = $shopA");
+$ownerLink = $dash($token, 'dash_link', 'POST', ['code' => $as($aKey, 'generate_invite', 'POST', [])['body']['code']]);
+$otherTillLink = $dash($other, 'dash_link', 'POST', ['code' => $as($aKey, 'generate_invite', 'POST', [])['body']['code']]);
+check($ownerLink['status'] === 201 && $otherTillLink['status'] === 201, 'till phone email: two dashboard accounts linked to shop A');
+$otherMember = (int) $pdo->query('SELECT client_id FROM dashboard_links WHERE id = ' . (int) $otherTillLink['body']['shop']['link_id'])->fetchColumn();
+check($as($aKey, 'revoke_device', 'POST', ['client_id' => $otherMember])['status'] === 200, "till phone email: the other account's link is removed in the app");
+$pdo->prepare('REPLACE INTO shop_signins (shop_id, email, secret_sealed, created_at, updated_at) VALUES (?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())')
+    ->execute([$shopA, "signin-$suffix@dash.test", 'not-used-here']);
+$mark = $captured();
+$phone = $as($aKey, 'payment_inbox_add_source', 'POST', ['label' => "Shop\nphone", 'user_id' => $adminId, 'password' => 'Till-Admin-1']);
+check($phone['status'] === 201 && ($phone['body']['owner_emailed'] ?? null) === 2, 'till phone email: added on the main device, 2 emails sent: ' . $phone['raw']);
+$sent = $mailsSince($mark);
+$to = array_column($sent, 'to');
+sort($to);
+check($to === ["owner-$suffix@dash.test", "signin-$suffix@dash.test"], 'till phone email: to the linked account and the sign-in email, not the removed one (' . implode(', ', $to) . ')');
+$mail = $sent[0] ?? ['subject' => '', 'body' => ''];
+check($mail['subject'] === 'A till phone was added to Mama Mboga Kisii', 'till phone email: the subject names the shop as its tills do (' . $mail['subject'] . ')');
+check(str_contains($mail['body'], 'Phone: Shop phone') && str_contains($mail['body'], "Set up by: amina on dash-a-$suffix")
+    && str_contains($mail['body'], '(Kenya time)') && str_contains($mail['body'], 'Settings > M-Pesa Till Phone and remove "Shop phone"'),
+    'till phone email: says which phone, who, on which device, when, and how to remove it: ' . $mail['body']);
+check(!str_contains(json_encode($sent), (string) ($phone['body']['key'] ?? 'no key')), "till phone email: never contains the phone's key");
+// the same address twice (any capitals) gets one email
+$pdo->prepare('UPDATE shop_signins SET email = ? WHERE shop_id = ?')->execute([strtoupper("owner-$suffix@dash.test"), $shopA]);
+$mark = $captured();
+$phone2 = $as($aKey, 'payment_inbox_add_source', 'POST', ['label' => 'Second phone', 'user_id' => $adminId, 'password' => 'Till-Admin-1']);
+check($phone2['status'] === 201 && ($phone2['body']['owner_emailed'] ?? null) === 1 && array_column($mailsSince($mark), 'to') === ["owner-$suffix@dash.test"],
+    'till phone email: one address on record twice gets one email: ' . $phone2['raw']);
+// removing one sends nothing; a joined till can neither add nor remove
+$joinedTill = "dash-a-till-$suffix";
+$joinedTillKey = $register($joinedTill);
+check($as($joinedTillKey, 'join_shop', 'POST', ['invite_code' => $as($aKey, 'generate_invite', 'POST', [])['body']['code']])['status'] === 200, 'till phone email: a till joins shop A');
+$mark = $captured();
+$refused = $as($joinedTillKey, 'payment_inbox_add_source', 'POST', ['label' => 'Cashier phone', 'user_id' => $adminId, 'password' => 'Till-Admin-1']);
+check($refused['status'] === 403 && $refused['body']['reason'] === 'not_main_device', 'till phone email: a joined till is refused: ' . $refused['raw']);
+check($as($joinedTillKey, 'payment_inbox_remove_source', 'POST', ['phone_id' => $phone['body']['phone']['id'], 'user_id' => $adminId, 'password' => 'Till-Admin-1'])['status'] === 403,
+    'till phone email: a joined till cannot remove one either');
+check($as($aKey, 'payment_inbox_remove_source', 'POST', ['phone_id' => $phone['body']['phone']['id'], 'user_id' => $adminId, 'password' => 'Till-Admin-1'])['status'] === 200,
+    'till phone email: the main device removes one');
+check($mailsSince($mark) === [], 'till phone email: nothing is sent for a refused phone or a removed one');
+// added from the NexaPOS shop admin page (the licence server, with the admin secret): the owner hears about that too
+$mark = $captured();
+$viaAdmin = call($baseUrl, 'store_inbox_add_phone', 'POST', ['shop_id' => $shopA, 'label' => 'Admin page phone'],
+    ['X-Admin-Secret: ' . (getenv('PLATFORM_ADMIN_SECRET') ?: 'integration-admin')]);
+$adminMails = $mailsSince($mark);
+check($viaAdmin['status'] === 201 && ($viaAdmin['body']['owner_emailed'] ?? null) === 1 && count($adminMails) === 1
+    && str_contains($adminMails[0]['body'], "Set up by: NexaPOS shop admin\n"), 'till phone email: a phone added from the shop admin page is emailed too: ' . $viaAdmin['raw']);
+// no address on record: the phone is still added
+$pdo->exec("DELETE FROM shop_signins WHERE shop_id = $shopA");
+$pdo->exec("DELETE FROM dashboard_links WHERE shop_id = $shopA");
+$phone3 = $as($aKey, 'payment_inbox_add_source', 'POST', ['label' => 'Third phone', 'user_id' => $adminId, 'password' => 'Till-Admin-1']);
+check($phone3['status'] === 201 && ($phone3['body']['owner_emailed'] ?? null) === 0, 'till phone email: with no address on record the phone is still added: ' . $phone3['raw']);
+$pdo->exec("DELETE FROM payment_inbox_sources WHERE shop_id = $shopA");
+
 // ---- sessions, a forgotten password, the limits -------------------------------------------------------------------------
 check($dash($token2, 'dash_sign_out', 'POST', [])['status'] === 200 && $dash($token2, 'dash_me')['status'] === 401, 'signing out ends that session');
 check($dash($token, 'dash_me')['status'] === 200, 'the other session goes on');

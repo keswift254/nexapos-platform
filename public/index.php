@@ -766,25 +766,57 @@ if ($action === 'payment_inbox_sources' && $method === 'GET') {
     jsonResponse(['success' => true, 'phones' => PaymentInbox::sources($pdo, (int) $client['shop_id']), 'max_phones' => PaymentInbox::MAX_SOURCES]);
 }
 
+/**
+ * Tells the shop's owner a till phone was added (security check 2026-12-30): to the addresses the owner has proved (see
+ * PaymentInbox::ownerAddresses). Best effort - the phone is added whether or not an email goes out. How many were sent.
+ */
+function tillPhoneAddedEmail(PDO $pdo, array $platformConfig, int $shopId, string $shopName, array $source, string $byUser, string $fromDevice): int
+{
+    try {
+        $addresses = PaymentInbox::ownerAddresses($pdo, $shopId);
+        if ($addresses === []) {
+            return 0;
+        }
+        $mail = PaymentInbox::addedEmail(PaymentInbox::shopName($pdo, $shopId, $shopName), $source, $byUser, $fromDevice,
+            new DateTimeImmutable('now', new DateTimeZone('UTC')));
+        $mailer = SupportMailer::fromConfig($platformConfig);
+        $sent = 0;
+        foreach ($addresses as $to) {
+            if ($mailer->send($to, $mail['subject'], $mail['body'])) {
+                $sent++;
+            }
+        }
+        return $sent;
+    } catch (Throwable) {
+        return 0;
+    }
+}
+
 // Sets a phone up: answers with its key, once. Whoever holds a key can pass on a made-up message, so this needs the
-// password of an administrator of the shop, checked here against the shop's own users - not just a device of the shop.
+// password of an administrator of the shop, checked here against the shop's own users - not just a device of the shop -
+// and (security check 2026-12-30) the shop's MAIN device: every device holds the users' password hashes, so a cashier who
+// guessed an administrator's PIN could otherwise add their own phone from any till. The owner is emailed.
 if ($action === 'payment_inbox_add_source' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
     refuseDuringTrial($pdo, $platformConfig, $client, 'payments');
     $body = requestBody();
     try {
+        PaymentInbox::requireMainDevice($client);
         $admin = PaymentInbox::requireAdmin($pdo, (int) $client['shop_id'], (string) ($body['user_id'] ?? ''), (string) ($body['password'] ?? ''));
         $added = PaymentInbox::addSource($pdo, (int) $client['shop_id'], (int) $client['id'], (string) ($body['label'] ?? ''), $admin['username']);
     } catch (PaymentInboxRefusal $refusal) {
         paymentInboxRefused($refusal);
     }
-    jsonResponse(['success' => true, 'key' => $added['key'], 'phone' => $added['source']], 201);
+    $emailed = tillPhoneAddedEmail($pdo, $platformConfig, (int) $client['shop_id'], (string) ($client['business_name'] ?? ''),
+        $added['source'], $admin['username'], (string) ($client['device_label'] ?? ''));
+    jsonResponse(['success' => true, 'key' => $added['key'], 'phone' => $added['source'], 'owner_emailed' => $emailed], 201);
 }
 
 if ($action === 'payment_inbox_remove_source' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
     $body = requestBody();
     try {
+        PaymentInbox::requireMainDevice($client);
         PaymentInbox::requireAdmin($pdo, (int) $client['shop_id'], (string) ($body['user_id'] ?? ''), (string) ($body['password'] ?? ''));
     } catch (PaymentInboxRefusal $refusal) {
         paymentInboxRefused($refusal);
@@ -894,7 +926,8 @@ if (str_starts_with($action, 'store_inbox_')) {
             } catch (PaymentInboxRefusal $refusal) {
                 paymentInboxRefused($refusal);
             }
-            jsonResponse(['success' => true, 'shop' => $shop, 'key' => $added['key'], 'phone' => $added['source']], 201);
+            $emailed = tillPhoneAddedEmail($pdo, $platformConfig, $storeShopId, $shop['name'], $added['source'], 'NexaPOS shop admin', '');
+            jsonResponse(['success' => true, 'shop' => $shop, 'key' => $added['key'], 'phone' => $added['source'], 'owner_emailed' => $emailed], 201);
         }
         if ($action === 'store_inbox_remove_phone' && $method === 'POST') {
             if (!PaymentInbox::removeSource($pdo, $storeShopId, (int) ($body['phone_id'] ?? 0))) {

@@ -17,7 +17,10 @@ use PDOException;
  *
  *  - A SOURCE is a phone allowed to pass messages on. It holds a long random key (only the key's hash is stored). Adding
  *    or removing one needs the password of an administrator of the shop, checked HERE against the shop's own user list:
- *    whoever holds a key could pass on a made-up message, so a cashier must not be able to get one.
+ *    whoever holds a key could pass on a made-up message, so a cashier must not be able to get one. And (security check
+ *    2026-12-30) it is done on the shop's MAIN device only - every device holds the users' password hashes, so a cashier
+ *    who guessed an administrator's PIN could otherwise add their own phone from any till - and the owner is emailed
+ *    whenever a phone is added.
  *  - INGEST keeps only payments RECEIVED (see MpesaSms); a balance or money the owner sent is dropped unread.
  *  - CLAIM ties a code to a sale. With no message for the code it can still be claimed (a code typed by the cashier,
  *    "not confirmed") unless the till asks for the message to be there; the message confirms it whenever it arrives.
@@ -36,6 +39,22 @@ final class PaymentInbox
 
     // ------------------------------------------------------------------------------------------------------------
     // Who may add or remove a phone
+
+    public const NOT_MAIN_DEVICE = "Till phones are set up and removed on the shop's main device only. Do it there. To have "
+        . 'an Android phone pass messages on, paste the key the main device shows into M-Pesa messages from this phone.';
+
+    /**
+     * Refuses unless [client] is the shop's main device. Checked BEFORE the administrator's password, so another device
+     * of the shop cannot use this to try passwords either.
+     *
+     * @param array<string,mixed> $client
+     */
+    public static function requireMainDevice(array $client): void
+    {
+        if (!(bool) ($client['is_owner'] ?? false)) {
+            throw new PaymentInboxRefusal(403, 'not_main_device', self::NOT_MAIN_DEVICE);
+        }
+    }
 
     /**
      * The shop's administrator [userId] if [password] is theirs. Refuses (and counts a wrong password) otherwise.
@@ -128,6 +147,81 @@ final class PaymentInbox
             }
         }
         throw new \RuntimeException('The new phone could not be read back.');
+    }
+
+    /** The most addresses one "a phone was added" email goes to. */
+    public const MAX_OWNER_ADDRESSES = 5;
+
+    /**
+     * Where to tell the shop's owner a phone was added: the addresses the owner has proved - the shop's sign-in email
+     * (set on the main device with the authenticator) and the owner dashboard accounts linked to the shop by the main
+     * device's code (a dashboard member removed in the app no longer counts). Each once, lower case.
+     *
+     * @return list<string>
+     */
+    public static function ownerAddresses(PDO $pdo, int $shopId): array
+    {
+        $found = [];
+        $signin = $pdo->prepare('SELECT email FROM shop_signins WHERE shop_id = ?');
+        $signin->execute([$shopId]);
+        foreach ($signin->fetchAll(PDO::FETCH_COLUMN) as $email) {
+            $found[] = (string) $email;
+        }
+        $dashboards = $pdo->prepare("SELECT a.email FROM dashboard_links l
+            JOIN clients c ON c.id = l.client_id
+            JOIN dashboard_accounts a ON a.id = l.account_id
+            WHERE l.shop_id = ? AND c.status <> 'disabled' AND c.shop_id = l.shop_id
+            ORDER BY l.created_at, l.id");
+        $dashboards->execute([$shopId]);
+        foreach ($dashboards->fetchAll(PDO::FETCH_COLUMN) as $email) {
+            $found[] = (string) $email;
+        }
+        $out = [];
+        foreach ($found as $email) {
+            $email = strtolower(trim($email));
+            if (filter_var($email, FILTER_VALIDATE_EMAIL) && !in_array($email, $out, true)) {
+                $out[] = $email;
+            }
+        }
+        return array_slice($out, 0, self::MAX_OWNER_ADDRESSES);
+    }
+
+    /** The shop's name as its tills show it (business settings), else [fallback] (the settlement name), else its number. */
+    public static function shopName(PDO $pdo, int $shopId, string $fallback = ''): string
+    {
+        $find = $pdo->prepare("SELECT payload FROM sync_changes WHERE shop_id = ? AND table_name = 'business_settings' ORDER BY id DESC LIMIT 1");
+        $find->execute([$shopId]);
+        $payload = json_decode((string) ($find->fetchColumn() ?: ''), true);
+        $name = is_array($payload) ? trim((string) ($payload['businessName'] ?? '')) : '';
+        if ($name === '') {
+            $name = trim($fallback);
+        }
+        return $name !== '' ? $name : 'shop number ' . $shopId;
+    }
+
+    /**
+     * The email telling the owner a phone was added. Plain text; every value in it is flattened to one line.
+     *
+     * @param array<string,mixed> $source the phone as sources() gives it
+     * @return array{subject:string,body:string}
+     */
+    public static function addedEmail(string $shopName, array $source, string $byUser, string $fromDevice, \DateTimeInterface $at): array
+    {
+        $line = static fn (string $text, int $max): string => mb_substr(trim((string) preg_replace('/[\x00-\x1F\x7F\s]+/u', ' ', $text)), 0, $max);
+        $shop = $line($shopName, 80);
+        $label = $line((string) ($source['label'] ?? ''), 60);
+        $by = $line($byUser, 80);
+        $device = $line($fromDevice, 80);
+        $when = \DateTimeImmutable::createFromInterface($at)->setTimezone(new \DateTimeZone('Africa/Nairobi'))->format('j M Y, H:i');
+        $body = 'A phone was set up to pass M-Pesa payment messages on to ' . ($shop === '' ? 'your shop' : $shop) . ".\n\n"
+            . 'Phone: ' . $label . "\n"
+            . 'Set up by: ' . ($by === '' ? 'an administrator' : $by) . ($device === '' ? '' : ' on ' . $device) . "\n"
+            . 'When: ' . $when . " (Kenya time)\n\n"
+            . "If this was you, there is nothing to do.\n\n"
+            . "If it was not you, remove the phone now: on the shop's main device open Settings > M-Pesa Till Phone and remove \""
+            . $label . "\". Then change that administrator's password. Until the phone is removed, whoever has it can make "
+            . "sales look paid by M-Pesa.\n\nNexaPOS\n";
+        return ['subject' => 'A till phone was added to ' . ($shop === '' ? 'your shop' : $shop), 'body' => $body];
     }
 
     /** The shop's phones that are set up now (never their keys). @return list<array<string,mixed>> */

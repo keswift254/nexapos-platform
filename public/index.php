@@ -405,9 +405,26 @@ function headerValue(string $name): string
  * cross-shop admin action this service has (list_all_devices). */
 function requireAdmin(array $platformConfig): void
 {
+    global $pdo;
+    // (security check 2026-12-30) Wrong secrets are counted by network address (admin_auth_failures). After
+    // admin_failures_per_ip of them in 15 minutes the address is refused until the window passes - even with the right
+    // secret, or the lock would not slow guessing down. Only a secret that was sent counts: a request without one guesses
+    // nothing. Counted per address only, never for everyone, so no stranger can lock the owner or the licence server out.
+    $ip = substr(trim((string) ($_SERVER['REMOTE_ADDR'] ?? '')), 0, 45);
+    if ($ip !== '') {
+        $recent = $pdo->prepare('SELECT COUNT(*) FROM admin_auth_failures WHERE ip_address = ? AND failed_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL 15 MINUTE)');
+        $recent->execute([$ip]);
+        if ((int) $recent->fetchColumn() >= max(1, (int) ($platformConfig['admin_failures_per_ip'] ?? 10))) {
+            header('Retry-After: 900');
+            jsonResponse(['success' => false, 'message' => 'Too many wrong admin secrets from this address. Wait 15 minutes and try again.'], 429);
+        }
+    }
     $secret = trim(headerValue('X-Admin-Secret'));
     $expected = (string) $platformConfig['admin_secret'];
     if ($expected === '' || !hash_equals($expected, $secret)) {
+        if ($secret !== '' && $ip !== '') {
+            $pdo->prepare('INSERT INTO admin_auth_failures (ip_address, failed_at) VALUES (?, UTC_TIMESTAMP())')->execute([$ip]);
+        }
         jsonResponse(['success' => false, 'message' => 'Invalid or missing admin secret.'], 401);
     }
 }
@@ -1439,13 +1456,9 @@ if ($action === 'admin_close_support_ticket' && $method === 'POST') {
 // Database::connection() above rather than skipping it, so a deploy
 // only reports healthy once the DB is actually reachable, not just PHP.
 if ($action === 'health' && $method === 'GET') {
-    // db_host is safe to expose (a hostname isn't a secret) and is the
-    // fastest way to confirm which database is actually live after a
-    // manual switch to/from the standby - see the standby runbook. Not
-    // the full DSN/credentials, just enough to tell primary from
-    // standby apart at a glance.
-    $dbConfig = require __DIR__ . '/../config/config.php';
-    jsonResponse(['success' => true, 'service' => 'nexapos_platform', 'db_host' => $dbConfig['db']['host']]);
+    // (security check 2026-12-30) No database host any more: there is one database (localhost on NameCrane) since the
+    // Aiven standby went, and a health answer tells strangers nothing about the set-up.
+    jsonResponse(['success' => true, 'service' => 'nexapos_platform']);
 }
 
 /**
@@ -2394,6 +2407,14 @@ if ($action === 'push_changes' && $method === 'POST') {
             if (in_array($tableName, ['users', 'roles'], true)
                 && !(bool) $client['is_owner']) {
                 throw new \RuntimeException('Only the primary device may change users or roles.');
+            }
+            // (security check 2026-12-30, owner: "do this") The shop's settings too: they carry the M-Pesa till/paybill
+            // printed on every receipt (receiptPayment*), the price factors and the business name, so a cashier's device
+            // must not be able to change them for the whole shop. Checked on the device that SENDS the change (a relayed
+            // change names its source, which a sender could make up). The app sets such a refused row aside, shows it on
+            // Sync & Invites and sends everything else.
+            if ($tableName === 'business_settings' && !(bool) $client['is_owner']) {
+                throw new \RuntimeException('Only the main device may change the shop\'s settings.');
             }
             // A finished sale's money and lines are historical records. A
             // refund is a separate sale, so no till needs to rewrite these.

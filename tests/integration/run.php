@@ -186,6 +186,26 @@ $primaryUser = ['id' => 'primary-user', 'createdByDeviceId' => 'owner-device', '
 check(request($baseUrl, 'push_changes', 'POST', ['changes' => [[
     'table_name' => 'users', 'row_id' => $primaryUser['id'], 'local_rev' => 90001, 'updated_at' => $primaryUser['updatedAt'], 'payload' => $primaryUser,
 ]]], ['Authorization: Bearer ' . $ownerKey])['status'] === 200, 'The primary device could not change users.');
+// (security check 2026-12-30) The shop's settings (the M-Pesa number printed on receipts, the price factors, the name) only
+// from the main device - also when a joined device passes a change on in the main device's name.
+$settingsRow = static fn (string $device, int $rev): array => [
+    'id' => 'settings', 'createdByDeviceId' => $device, 'localRev' => $rev, 'updatedAt' => gmdate('Y-m-d\TH:i:s') . 'Z',
+    'businessName' => 'Test shop', 'receiptPaymentType' => 'till', 'receiptPaymentNumber' => ($device === 'owner-device' ? '123456' : '999999'),
+];
+$settingsPush = static fn (string $key, array $row): array => request($baseUrl, 'push_changes', 'POST', ['changes' => [[
+    'table_name' => 'business_settings', 'row_id' => 'settings', 'local_rev' => $row['localRev'], 'updated_at' => $row['updatedAt'],
+    'payload' => $row, 'source_device_id' => $row['createdByDeviceId'],
+]]], ['Authorization: Bearer ' . $key]);
+$joinedSettings = $settingsPush($joinedKey, $settingsRow($joinedDeviceId, 90002));
+check($joinedSettings['status'] === 422 && ($joinedSettings['body']['message'] ?? '') === "Could not record changes: Only the main device may change the shop's settings.",
+    "A joined device changed the shop's settings: " . $joinedSettings['raw']);
+$relayedSettings = $settingsPush($joinedKey, array_merge($settingsRow('owner-device', 90003), ['receiptPaymentNumber' => '999999']));
+check($relayedSettings['status'] === 422 && ($relayedSettings['body']['message'] ?? '') === "Could not record changes: Only the main device may change the shop's settings.",
+    "A joined device changed the shop's settings in the main device's name: " . $relayedSettings['raw']);
+check($settingsPush($ownerKey, $settingsRow('owner-device', 90004))['status'] === 200, "The main device could not change the shop's settings.");
+check((int) $pdo->query("SELECT COUNT(*) FROM sync_changes WHERE table_name = 'business_settings' AND payload LIKE '%999999%'")->fetchColumn() === 0
+    && (int) $pdo->query("SELECT COUNT(*) FROM sync_changes WHERE table_name = 'business_settings' AND device_id = 'owner-device' AND local_rev = 90004")->fetchColumn() === 1,
+    "The shop's settings were not exactly the main device's.");
 // A paid sale's money, lines and payments stay as recorded; the same record sent again (renumbered) still goes up.
 $paidRevision = 90100;
 $joinedPush = static function (string $table, array $payload) use ($baseUrl, $joinedKey, $joinedDeviceId, &$paidRevision): array {
@@ -1529,6 +1549,35 @@ check(register($baseUrl, 'limit-check-over-all')['status'] === 429, 'New devices
 $pdo->exec("DELETE FROM registration_attempts WHERE id > $lastRealAttempt");
 check(register($baseUrl, 'limit-check-after')['status'] === 201, 'Registration did not work again below the limits.');
 echo "Registration limit tests passed.\n";
+
+// (security check 2026-12-30) The health answer names no database host.
+$health = request($baseUrl, 'health');
+check($health['status'] === 200 && ($health['body']['success'] ?? false) === true && !array_key_exists('db_host', (array) $health['body']),
+    'The health check still names the database host: ' . $health['raw']);
+
+// (security check 2026-12-30) Wrong admin secrets: after 10 from one address in 15 minutes that address is refused, even
+// with the right secret; a request without a secret is not counted. Cleared again afterwards for the tests that follow.
+$pdo->exec('DELETE FROM admin_auth_failures');
+$adminCall = static fn (string $secret): array => request($baseUrl, 'list_all_devices', 'GET', null, $secret === '' ? [] : ['X-Admin-Secret: ' . $secret]);
+check($adminCall($adminSecret)['status'] === 200, 'The admin secret did not work before any wrong one.');
+for ($i = 0; $i < 3; $i++) {
+    check($adminCall('')['status'] === 401, 'An admin action answered without the secret.');
+}
+check((int) $pdo->query('SELECT COUNT(*) FROM admin_auth_failures')->fetchColumn() === 0, 'A request without an admin secret was counted as a wrong one.');
+for ($i = 0; $i < 9; $i++) {
+    check($adminCall('wrong-secret-' . $i)['status'] === 401, 'A wrong admin secret was not refused.');
+}
+check($adminCall($adminSecret)['status'] === 200, 'The admin secret was refused after only 9 wrong ones.');
+check($adminCall('wrong-secret-9')['status'] === 401, 'The 10th wrong admin secret was not refused.');
+$lockedOut = $adminCall($adminSecret);
+check($lockedOut['status'] === 429 && str_contains($lockedOut['raw'], 'Too many wrong admin secrets'),
+    'An address that sent 10 wrong admin secrets was not refused: ' . $lockedOut['raw']);
+check($adminCall('wrong-secret-10')['status'] === 429 && (int) $pdo->query('SELECT COUNT(*) FROM admin_auth_failures')->fetchColumn() === 10,
+    'A locked-out address kept being counted or answered.');
+$pdo->exec("UPDATE admin_auth_failures SET failed_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 16 MINUTE)");
+check($adminCall($adminSecret)['status'] === 200, 'The admin secret did not work again once the 15 minutes had passed.');
+$pdo->exec('DELETE FROM admin_auth_failures');
+echo "Admin secret limit tests passed.\n";
 
 // "Manual Till/Paybill": the shop's payment inbox.
 require __DIR__ . '/payment_inbox.php';

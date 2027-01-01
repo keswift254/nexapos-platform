@@ -22,6 +22,8 @@ $config = [
     // address, and in all, per hour (a shop setting up its tills does a handful; mobile networks share addresses).
     'registrations_per_ip_per_hour' => (int) (getenv('PLATFORM_REGISTRATIONS_PER_IP_PER_HOUR') ?: 30),
     'registrations_per_hour' => (int) (getenv('PLATFORM_REGISTRATIONS_PER_HOUR') ?: 600),
+    // wrong admin secrets one network address may send in 15 minutes before it is refused (requireAdmin)
+    'admin_failures_per_ip' => (int) (getenv('PLATFORM_ADMIN_FAILURES_PER_IP') ?: 10),
     // Where the sync server asks what licenses its shops' devices hold (LicenseCheck), and the secret it asks with
     // (empty: the admin secret, the same value both servers have today).
     'license_api_url' => getenv('PLATFORM_LICENSE_API_URL') ?: 'https://license.nexapos.cc/index.php',

@@ -36,6 +36,7 @@ final class MaintenanceService
                 $batchSize,
                 $maxBatches
             ),
+            'admin_auth_failures' => $this->deleteOlderThan('admin_auth_failures', 'failed_at', 1, $batchSize, $maxBatches),
             'shop_invites' => $this->deleteOlderThan(
                 'shop_invites',
                 'expires_at',

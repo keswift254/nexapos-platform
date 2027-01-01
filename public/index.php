@@ -2135,34 +2135,151 @@ if ($action === 'transfer_primary_device' && $method === 'POST') {
     jsonResponse(['success' => true]);
 }
 
-// Sign in on a new device with the shop's email and authenticator code (2026-12-30, app 2.1.28) - see ShopSignin.
-// shop_signin: the primary device turns it on (POST {email, secret, code}), off (POST {enabled:false}) or asks (GET).
-if ($action === 'shop_signin' && ($method === 'GET' || $method === 'POST')) {
+// Sign in on a new device with the shop's email (2026-12-30, app 2.1.28; on by default with an emailed code since
+// 2027-01-02, app 2.1.30) - see ShopSignin.
+
+/** The shop's primary device (an installed app), or a 403 - the only device that sets sign-in up. */
+function requireSigninMainDevice(PDO $pdo): array
+{
     $client = Auth::requireClient($pdo);
     if (!(bool) $client['is_owner'] || $client['channel'] !== 'native') {
         jsonResponse(['success' => false, 'message' => 'Only the shop\'s main device can turn on signing in from new devices.'], 403);
     }
+    return $client;
+}
+
+/** An administrator of the shop with their password (PaymentInbox::requireAdmin), or the refusal as the answer. */
+function requireSigninAdmin(PDO $pdo, array $client, array $body): array
+{
+    try {
+        return PaymentInbox::requireAdmin($pdo, (int) $client['shop_id'], (string) ($body['user_id'] ?? ''), (string) ($body['password'] ?? ''));
+    } catch (PaymentInboxRefusal $e) {
+        jsonResponse(['success' => false, 'reason' => $e->reason, 'message' => $e->getMessage()], $e->status);
+    }
+}
+
+/** A short plain-text email about sign-in to [$to]; false when it could not be sent. */
+function sendSigninEmail(array $platformConfig, string $to, string $subject, string $body): bool
+{
+    try {
+        return SupportMailer::fromConfig($platformConfig)->send($to, $subject, $body);
+    } catch (Throwable) {
+        return false;
+    }
+}
+
+/** What a user-given name becomes inside an email: one line, at most 60 characters ([$fallback] when empty). */
+function signinEmailText(string $text, string $fallback): string
+{
+    $text = trim((string) preg_replace('/[\x00-\x1F\x7F]+/u', ' ', $text));
+    return mb_substr($text, 0, 60) ?: $fallback;
+}
+
+// shop_signin: the primary device asks (GET - a shop with no email yet starts with the email its license was bought
+// with, see ShopSignin::adoptPaidEmail), turns it off (POST {enabled:false}) or back on (POST {enabled:true}), or -
+// 2.1.28/2.1.29 - turns it on with an authenticator (POST {email, secret, code}).
+if ($action === 'shop_signin' && ($method === 'GET' || $method === 'POST')) {
+    $client = requireSigninMainDevice($pdo);
+    $shopId = (int) $client['shop_id'];
     $signin = new ShopSignin($pdo);
     if ($method === 'GET') {
-        jsonResponse(['success' => true] + $signin->status((int) $client['shop_id']));
+        $adopted = $signin->adoptPaidEmail($shopId, static fn (array $ids): array => (new LicenseCheck($pdo, $platformConfig))->paidEmails($ids, 5));
+        if ($adopted !== null) {
+            $shopName = signinEmailText(PaymentInbox::shopName($pdo, $shopId), 'your shop');
+            sendSigninEmail($platformConfig, $adopted, "Sign in on new devices is on for $shopName",
+                "Hello,\n\n"
+                . "Signing in to $shopName on a new phone or computer is now on, with this email. When someone signs in on a new device, NexaPOS emails a 6-digit code here. With that code the device joins the shop and can take over as the shop's main device.\n\n"
+                . "This is the email your NexaPOS license was bought with. To change it or turn this off, open NexaPOS on the shop's main device: Settings > Sync & Invites > Sign in on new devices.\n\n"
+                . "No one can sign in without a code sent to this email, so never share one.\n\n"
+                . "NexaPOS\n");
+        }
+        jsonResponse(['success' => true] + $signin->status($shopId));
     }
     $body = requestBody();
-    if (($body['enabled'] ?? true) === false) {
-        $signin->turnOff((int) $client['shop_id']);
-        jsonResponse(['success' => true] + $signin->status((int) $client['shop_id']));
+    if (($body['enabled'] ?? null) === false) {
+        $signin->turnOff($shopId);
+        jsonResponse(['success' => true] + $signin->status($shopId));
     }
     try {
-        $status = $signin->turnOn((int) $client['shop_id'], (int) $client['id'], (string) ($body['email'] ?? ''),
-            (string) ($body['secret'] ?? ''), (string) ($body['code'] ?? ''));
+        $status = ($body['enabled'] ?? null) === true && !isset($body['secret'])
+            ? $signin->turnBackOn($shopId)
+            : $signin->turnOn($shopId, (int) $client['id'], (string) ($body['email'] ?? ''), (string) ($body['secret'] ?? ''), (string) ($body['code'] ?? ''));
     } catch (ShopSigninRefusal $e) {
         jsonResponse(['success' => false, 'message' => $e->getMessage()], $e->status);
     }
     jsonResponse(['success' => true] + $status);
 }
 
-// A newly registered device signs in to its shop: like join_shop with an invite code, plus (installed apps only) a
-// one-time grant to become the primary device. The same answer for an unknown email as for a wrong code.
-if ($action === 'shop_signin_join' && $method === 'POST') {
+// The primary device confirms the shop's email: an administrator's password sends a code to it (start), the code sets
+// it (confirm - with the administrator's authenticator key when they have one, so signing in needs its code too).
+if ($action === 'shop_signin_email_start' && $method === 'POST') {
+    $client = requireSigninMainDevice($pdo);
+    $body = requestBody();
+    $admin = requireSigninAdmin($pdo, $client, $body);
+    $shopId = (int) $client['shop_id'];
+    $signin = new ShopSignin($pdo);
+    $email = ShopSignin::email((string) ($body['email'] ?? ''));
+    try {
+        $code = $signin->startConfirm($shopId, (int) $client['id'], $email);
+    } catch (ShopSigninRefusal $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], $e->status);
+    }
+    $shopName = signinEmailText(PaymentInbox::shopName($pdo, $shopId), 'your shop');
+    $by = signinEmailText($admin['name'] !== '' ? $admin['name'] : $admin['username'], 'An administrator');
+    $sent = sendSigninEmail($platformConfig, $email, "Your NexaPOS code: $code",
+        "Hello,\n\n"
+        . "$by is setting this email up for signing in to $shopName on new devices.\n\n"
+        . "Code: $code\n\n"
+        . "Type it in NexaPOS on the shop's main device. It works once, for " . ShopSignin::CODE_MINUTES . " minutes.\n\n"
+        . "Once it is set, a new phone or computer can sign in to the shop with a code NexaPOS emails here, and take over as the main device. If you did not ask for this, ignore this email.\n\n"
+        . "NexaPOS\n");
+    if (!$sent) {
+        $signin->dropCode('confirm', $shopId, $email, $code);
+        jsonResponse(['success' => false, 'message' => 'The code could not be emailed. Check the address and try again.'], 502);
+    }
+    jsonResponse(['success' => true, 'email' => $email, 'minutes' => ShopSignin::CODE_MINUTES]);
+}
+
+if ($action === 'shop_signin_email_confirm' && $method === 'POST') {
+    $client = requireSigninMainDevice($pdo);
+    $body = requestBody();
+    $shopId = (int) $client['shop_id'];
+    $secret = is_string($body['secret'] ?? null) && trim($body['secret']) !== '' ? (string) $body['secret'] : null;
+    try {
+        [$status, $former] = (new ShopSignin($pdo))->confirm($shopId, (int) $client['id'], (string) ($body['email'] ?? ''),
+            (string) ($body['code'] ?? ''), $secret, (string) ($body['secret_code'] ?? ''));
+    } catch (ShopSigninRefusal $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], $e->status);
+    }
+    if ($former !== null) {
+        // The email it was set to before hears about the change (someone may have changed it without the owner).
+        $shopName = signinEmailText(PaymentInbox::shopName($pdo, $shopId), 'your shop');
+        sendSigninEmail($platformConfig, $former, "Sign-in email changed for $shopName",
+            "Hello,\n\n"
+            . "The email for signing in to $shopName on new devices was changed from this one to " . ShopSignin::masked((string) $status['email']) . ". Codes for signing in now go there.\n\n"
+            . "If you did not change it, open NexaPOS on the shop's main device (Settings > Sync & Invites > Sign in on new devices) and set your email again, and check who can use that device.\n\n"
+            . "NexaPOS\n");
+    }
+    jsonResponse(['success' => true] + $status);
+}
+
+// The primary device adds (POST {secret, code}) or removes (POST {remove:true}) the administrator's authenticator, with
+// an administrator's password.
+if ($action === 'shop_signin_authenticator' && $method === 'POST') {
+    $client = requireSigninMainDevice($pdo);
+    $body = requestBody();
+    requireSigninAdmin($pdo, $client, $body);
+    try {
+        $status = (new ShopSignin($pdo))->setAuthenticator((int) $client['shop_id'], (int) $client['id'],
+            ($body['remove'] ?? false) === true ? null : (string) ($body['secret'] ?? ''), (string) ($body['code'] ?? ''));
+    } catch (ShopSigninRefusal $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()], $e->status);
+    }
+    jsonResponse(['success' => true] + $status);
+}
+
+// A newly registered device asks for a sign-in code to the shop's email. The same answer whether or not a shop uses it.
+if ($action === 'shop_signin_code' && $method === 'POST') {
     $client = Auth::requireClient($pdo);
     $body = requestBody();
     $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
@@ -2173,13 +2290,68 @@ if ($action === 'shop_signin_join' && $method === 'POST') {
         jsonResponse(['success' => false, 'message' => 'This device already belongs to a shop with other devices.'], 409);
     }
     $signin = new ShopSignin($pdo);
+    $email = ShopSignin::email((string) ($body['email'] ?? ''));
     try {
-        $found = $signin->findShop((string) ($body['email'] ?? ''), (string) ($body['code'] ?? ''), $ip, (int) $client['id']);
+        $codes = $signin->signinCodes($email, $ip, (int) $client['id']);
     } catch (ShopSigninRefusal $e) {
         jsonResponse(['success' => false, 'message' => $e->getMessage()], $e->status);
     }
+    if ($codes !== []) {
+        $device = signinEmailText((string) ($client['device_label'] ?? ''), 'no name');
+        $minutes = ShopSignin::CODE_MINUTES;
+        if (count($codes) === 1) {
+            $shopName = signinEmailText(PaymentInbox::shopName($pdo, $codes[0]['shop_id']), 'your shop');
+            $subject = 'Your NexaPOS sign-in code: ' . $codes[0]['code'];
+            $lines = "Someone is signing in to $shopName on a new device ($device).\n\nCode: {$codes[0]['code']}\n\n";
+        } else {
+            $subject = 'Your NexaPOS sign-in codes';
+            $lines = "Someone is signing in on a new device ($device). This email is set up for more than one shop: each has its own code.\n\n";
+            foreach ($codes as $one) {
+                $lines .= signinEmailText(PaymentInbox::shopName($pdo, $one['shop_id']), 'Shop ' . $one['shop_id']) . ': ' . $one['code'] . "\n";
+            }
+            $lines .= "\n";
+        }
+        $sent = sendSigninEmail($platformConfig, $email, $subject, "Hello,\n\n" . $lines
+            . "A code works once, for $minutes minutes, on that device only. With it, the device joins the shop and can take over as the shop's main device.\n\n"
+            . "If this is not you, do not share the code: no one can sign in without it.\n\n"
+            . "NexaPOS\n");
+        if (!$sent) {
+            foreach ($codes as $one) {
+                $signin->dropCode('signin', $one['shop_id'], $email, $one['code']);
+            }
+            error_log('[nexapos_platform] a shop sign-in code could not be emailed.');
+        }
+    }
+    jsonResponse(['success' => true, 'minutes' => ShopSignin::CODE_MINUTES,
+        'message' => 'If this email is set up for signing in, a code has been sent to it. Check your inbox (and spam).']);
+}
+
+// A newly registered device signs in to its shop with the emailed code (and the authenticator code when the shop has
+// one): like join_shop with an invite code, plus (installed apps only) a one-time grant to become the primary device.
+// The same answer for an unknown email as for a wrong code.
+if ($action === 'shop_signin_join' && $method === 'POST') {
+    $client = Auth::requireClient($pdo);
+    $body = requestBody();
+    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+    if (!isset($body['email_code'])) {
+        // 2.1.28/2.1.29 sign in with the authenticator code alone, which is no longer enough.
+        jsonResponse(['success' => false, 'reason' => 'update_required',
+            'message' => 'Signing in with the shop\'s email now needs a code sent to that email. Update NexaPOS (the sign-in screen has an Update button), then try again, or use an invite code from the main device.'], 422);
+    }
+    // The same rule as join_shop: a device whose shop has other devices cannot move (see there).
+    $coTenants = $pdo->prepare('SELECT COUNT(*) FROM clients WHERE shop_id = ?');
+    $coTenants->execute([$client['shop_id']]);
+    if ((int) $coTenants->fetchColumn() > 1) {
+        jsonResponse(['success' => false, 'message' => 'This device already belongs to a shop with other devices.'], 409);
+    }
+    $signin = new ShopSignin($pdo);
+    try {
+        $found = $signin->findByEmailCode((string) ($body['email'] ?? ''), (string) $body['email_code'], (string) ($body['code'] ?? ''), $ip, (int) $client['id']);
+    } catch (ShopSigninRefusal $e) {
+        jsonResponse(['success' => false, 'message' => $e->getMessage()] + ($e->reason !== '' ? ['reason' => $e->reason] : []), $e->status);
+    }
     if ($found === null) {
-        jsonResponse(['success' => false, 'message' => 'The email or authenticator code is wrong. A code works only once: if you have just used it, wait for the next one.'], 422);
+        jsonResponse(['success' => false, 'message' => 'The email or code is wrong. A code works for ' . ShopSignin::CODE_MINUTES . ' minutes, on the device that asked for it: ask for a new one if needed.'], 422);
     }
     $shopId = (int) $found['shop_id'];
     if ($shopId === (int) $client['shop_id']) {
@@ -2190,15 +2362,16 @@ if ($action === 'shop_signin_join' && $method === 'POST') {
     $target->execute([$shopId]);
     $targetShop = $target->fetch(PDO::FETCH_ASSOC);
     if (!$targetShop) {
-        jsonResponse(['success' => false, 'message' => 'The email or authenticator code is wrong.'], 422);
+        jsonResponse(['success' => false, 'message' => 'The email or code is wrong.'], 422);
     }
     refuseDuringTrial($pdo, $platformConfig, $targetShop, 'devices');
     $token = null;
     $pdo->beginTransaction();
     try {
-        if (!$signin->spend($shopId, (int) $found['step'])) {
+        if (!$signin->useCode((int) $found['code_id'])
+            || ($found['step'] !== null && !$signin->spend($shopId, (int) $found['step']))) {
             $pdo->rollBack();
-            jsonResponse(['success' => false, 'message' => 'That code has just been used. Wait for the next code and try again.'], 422);
+            jsonResponse(['success' => false, 'message' => 'That code has just been used. Ask for a new code and try again.'], 422);
         }
         $pdo->prepare('UPDATE clients SET shop_id = ?, is_owner = 0 WHERE id = ?')->execute([$shopId, $client['id']]);
         if ($client['channel'] === 'native') {

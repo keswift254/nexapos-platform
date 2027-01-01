@@ -551,11 +551,15 @@ CREATE TABLE IF NOT EXISTS dashboard_link_codes (
     INDEX idx_dashboard_link_codes_shop (shop_id, used_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Sign in on a new device with the shop's email + authenticator code (see migration 20261230_001).
+-- Sign in on a new device with the shop's email (see migrations 20261230_001 and 20270102_001): an emailed code, plus
+-- the administrator's authenticator code when secret_sealed is set. email_proof: 'code' | 'paid' | NULL (not confirmed).
 CREATE TABLE IF NOT EXISTS shop_signins (
     shop_id INT NOT NULL PRIMARY KEY,
     email VARCHAR(190) NOT NULL,
-    secret_sealed TEXT NOT NULL,
+    email_proof VARCHAR(10) NULL,
+    email_verified_at DATETIME NULL,
+    enabled TINYINT(1) NOT NULL DEFAULT 1,
+    secret_sealed TEXT NULL,
     last_step BIGINT NOT NULL DEFAULT 0,
     set_by_client_id INT NULL,
     created_at DATETIME NOT NULL,
@@ -586,6 +590,32 @@ CREATE TABLE IF NOT EXISTS shop_signin_grants (
     used_at DATETIME NULL,
     UNIQUE INDEX uq_shop_signin_grants_hash (token_hash),
     INDEX idx_shop_signin_grants_client (client_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Emailed sign-in codes ('confirm': the main device proves the shop's email; 'signin': a new device signs in), hashed.
+CREATE TABLE IF NOT EXISTS shop_signin_codes (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    purpose VARCHAR(10) NOT NULL,
+    shop_id INT NOT NULL,
+    email VARCHAR(190) NOT NULL,
+    client_id INT NOT NULL,
+    ip_address VARCHAR(45) NOT NULL DEFAULT '',
+    code_hash CHAR(64) NOT NULL,
+    attempts INT NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    expires_at DATETIME NOT NULL,
+    used_at DATETIME NULL,
+    INDEX idx_shop_signin_codes_client (client_id, purpose, created_at),
+    INDEX idx_shop_signin_codes_email (email, purpose, created_at),
+    INDEX idx_shop_signin_codes_shop (shop_id, purpose, created_at),
+    INDEX idx_shop_signin_codes_ip (ip_address, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- When the license server was last asked for a shop's paid email, and the email it named when none proved it yet.
+CREATE TABLE IF NOT EXISTS shop_signin_checks (
+    shop_id INT NOT NULL PRIMARY KEY,
+    checked_at DATETIME NOT NULL,
+    paid_email VARCHAR(190) NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Wrong admin secrets, by network address (security check 2026-12-30): requireAdmin refuses an address for 15 minutes

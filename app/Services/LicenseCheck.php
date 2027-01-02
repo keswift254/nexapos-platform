@@ -161,6 +161,50 @@ final class LicenseCheck
         return $body['devices'];
     }
 
+    /**
+     * The email each device's current bought license was paid with (the license server's license_paid_email, behind
+     * the same secret): device id => {email, proven}, only for devices that have one. proven: a code sent to that email
+     * was typed in once. For "Sign in on new devices" (ShopSignin::adoptPaidEmail).
+     *
+     * @param list<string> $deviceIds
+     * @return array<string,array{email:string,proven:bool}>
+     */
+    public function paidEmails(array $deviceIds, int $timeoutSeconds = 5): array
+    {
+        $url = (string) ($this->config['license_api_url'] ?? '');
+        $secret = (string) (($this->config['license_api_secret'] ?? '') ?: ($this->config['admin_secret'] ?? ''));
+        if ($url === '' || $secret === '') {
+            throw new \RuntimeException('The license server is not configured.');
+        }
+        $ch = curl_init($url . (str_contains($url, '?') ? '&' : '?') . 'action=license_paid_email');
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => json_encode(['device_ids' => array_values(array_slice($deviceIds, 0, 50))], JSON_THROW_ON_ERROR),
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json', 'X-Admin-Secret: ' . $secret],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => min(5, $timeoutSeconds),
+            CURLOPT_TIMEOUT => $timeoutSeconds,
+        ]);
+        $raw = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $error = curl_error($ch);
+        curl_close($ch);
+        if ($raw === false) {
+            throw new \RuntimeException('The license server could not be reached: ' . $error);
+        }
+        $body = json_decode((string) $raw, true);
+        if ($status !== 200 || !is_array($body) || ($body['success'] ?? false) !== true || !is_array($body['devices'] ?? null)) {
+            throw new \RuntimeException('The license server answered ' . $status . '.');
+        }
+        $out = [];
+        foreach ($body['devices'] as $id => $device) {
+            if (is_string($id) && is_array($device) && is_string($device['email'] ?? null)) {
+                $out[$id] = ['email' => $device['email'], 'proven' => ($device['proven'] ?? false) === true];
+            }
+        }
+        return $out;
+    }
+
     /** Works out and stores one shop's verified license from what its devices hold. */
     private function record(int $shopId, array $clients, array $statuses): void
     {

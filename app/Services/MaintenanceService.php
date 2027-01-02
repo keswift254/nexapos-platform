@@ -37,6 +37,9 @@ final class MaintenanceService
                 $maxBatches
             ),
             'admin_auth_failures' => $this->deleteOlderThan('admin_auth_failures', 'failed_at', 1, $batchSize, $maxBatches),
+            // Sign in on new devices (ShopSignin): emailed codes last 15 minutes and wrong tries count for a day at most.
+            'shop_signin_codes' => $this->deleteOlderThan('shop_signin_codes', 'created_at', 2, $batchSize, $maxBatches),
+            'shop_signin_attempts' => $this->deleteOlderThan('shop_signin_attempts', 'attempted_at', 2, $batchSize, $maxBatches),
             'shop_invites' => $this->deleteOlderThan(
                 'shop_invites',
                 'expires_at',

@@ -1,5 +1,6 @@
 <?php
-// A stand-in for the license server's license_status action, for tests/integration/license_check.php only.
+// A stand-in for the license server's license_status and license_paid_email actions, for
+// tests/integration/license_check.php and shop_signin.php.
 // What it answers comes from the JSON file named by FAKE_LICENSE_STATE, which the test writes:
 //   {"devices": {"<device id>": {"state": "active", "valid_until": null, "never_expires": true, "licenses": 1}, ...},
 //    "fail": false, "calls": 0}
@@ -14,7 +15,8 @@ $state = is_file($stateFile) ? (json_decode((string) file_get_contents($stateFil
 $state['calls'] = (int) ($state['calls'] ?? 0) + 1;
 file_put_contents($stateFile, json_encode($state));
 
-if (($_GET['action'] ?? '') !== 'license_status' || $_SERVER['REQUEST_METHOD'] !== 'POST') {
+$action = (string) ($_GET['action'] ?? '');
+if (!in_array($action, ['license_status', 'license_paid_email'], true) || $_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(404);
     echo json_encode(['success' => false, 'message' => 'Unknown action.']);
     return true;
@@ -31,6 +33,19 @@ if (($state['fail'] ?? false) === true) {
     return true;
 }
 $ids = json_decode((string) file_get_contents('php://input'), true)['device_ids'] ?? [];
+if ($action === 'license_paid_email') {
+    // {"paid_emails": {"<device id>": {"email": "...", "proven": true}}}: only the devices listed are answered.
+    $state['paid_calls'] = (int) ($state['paid_calls'] ?? 0) + 1;
+    file_put_contents($stateFile, json_encode($state));
+    $devices = [];
+    foreach ($ids as $id) {
+        if (isset($state['paid_emails'][$id])) {
+            $devices[$id] = $state['paid_emails'][$id];
+        }
+    }
+    echo json_encode(['success' => true, 'devices' => (object) $devices]);
+    return true;
+}
 $devices = [];
 foreach ($ids as $id) {
     $devices[$id] = $state['devices'][$id] ?? ['state' => 'none', 'valid_until' => null, 'never_expires' => false, 'licenses' => 0];
